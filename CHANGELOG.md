@@ -3,6 +3,40 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- New `showwork lock` and `tests_intact` check type refuse a clean close when
+  the agent moved its own finish line (#179). `lock` records a `session.lock`
+  event with the requirements digest and the SHA-256 of each command script
+  and of every file an explicit `--path` glob matches. A later edit, deletion
+  or new file there, or a requirement added after the lock, fails `verify`,
+  `finish` and `gate` with `refuse_reason: locked_checks_changed`, even when a
+  claim names the file. `tests_intact` pins a base commit and compares Python
+  test files with `ast`: a deleted test file or test, a new skip or xfail
+  marker, or fewer assertions or literal parametrize cases fail with
+  `tests_weakened`. Adding tests passes. In a locked or `tests_intact`
+  session, if a test file covered by a declared check is rewritten in the
+  same session as the code, finish refuses and names the test file and the
+  check. That rewrite is judged against the session-start copy of the test
+  file, read from the first `tests_intact` base, lock commit or `HEAD` that
+  holds it. A commit before `lock` or `finish` does not hide a rewrite, and a
+  new test in a file newer than the base passes. Other sessions can
+  update an assertion with the code. Finish events of a locked session carry
+  `lock_check`. Both readers accept the new event and check type, and the
+  badge reruns the lock's file comparison. Counts are not meaning: a weaker
+  assertion with the same count still passes `tests_intact` alone. See
+  `docs/locked-checks.md`; SPEC.md documents both. This supersedes the stale
+  closed PR #182.
+- `showwork init` detects an obvious test command (pytest, `npm test`,
+  `go test ./...`, `cargo test`) and writes a default contract that `start`
+  applies, so `finish` can PASS or REFUSE without a handwritten `require` /
+  `claim`. If nothing is detected, it says so and writes no contract.
+  Existing config is still skipped unless `--force` (#178).
+  The session's hash-chained requirement holds the detected command, so an
+  edit to `.showwork/contract.json` after `start` cannot change the check.
+  A close refuses when `.showwork/run_default_check.py` differs from the
+  packaged template. The runner finds `npm` and other programs on `PATH`,
+  so `npm.cmd` runs on Windows. showwork runs the runner with `python -I`,
+  so a module planted in `.showwork/` (for example `subprocess.py`) cannot
+  replace one the runner imports and fake a pass.
 - A failed `command` check now shows a bounded, redacted tail of each stream
   that has output. Before, any text on stderr hid stdout, so a one-line
   warning hid pytest's failure, which pytest prints on stdout (#174).

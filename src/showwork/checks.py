@@ -22,6 +22,9 @@ Check types:
                   # Fixed timeout, bounded response, no redirects, HTTP(S) only.
     git_state     {clean?: bool, branch?: str, commit?: hex prefix}
                   # Fixed git subcommands; at least one assertion is required.
+    tests_intact  {path, base: full commit ID}
+                  # Static ast comparison of Python test files with the base:
+                  # no deleted tests, new skips/xfails, or fewer assertions.
 
 Vacuous checks are rejected, not blessed: a regex that matches the empty
 string proves nothing, and a glob count that is always true (>= 0) proves
@@ -84,6 +87,7 @@ CHECK_FIELDS = {
     "command": frozenset({"type", "argv", "expect_exit", "stdout_contains"}),
     "http_probe": frozenset({"type", "url", "expect_status", "body_contains"}),
     "git_state": frozenset({"type", "clean", "branch", "commit"}),
+    "tests_intact": frozenset({"type", "path", "base"}),
 }
 
 # Claim-time and verify-time hint when a command check cannot run.
@@ -598,6 +602,9 @@ def validate_check_shape(check: dict, root: Path) -> str | None:
                 "git_state.commit must be a hexadecimal prefix of at least 7 characters"
             )
         return None
+    if ctype == "tests_intact":
+        from .tests_intact import shape_error
+        return shape_error(check)
     return None
 
 
@@ -623,6 +630,13 @@ def chk_command(c: dict, root: Path, *, evidence: dict | None = None,
     shape_err = _command_shape_error(c, root, require_script_file=True)
     if shape_err is not None:
         return ("error", shape_err)
+    # The init runner lives in .showwork/, which the tree snapshot skips, so
+    # an edit to it is not an undeclared change. Refuse it before it runs.
+    from .contract import RUNNER_CHANGED, is_default_runner, runner_matches_template
+    default_runner = (root / c["argv"][1]).resolve()
+    runs_default_runner = is_default_runner(root, default_runner)
+    if runs_default_runner and not runner_matches_template(default_runner):
+        return ("fail", RUNNER_CHANGED)
     # Runner policy, rather than a mutable claim, chooses the execution budget.
     # Keep a finite upper bound and reject malformed settings before execution.
     timeout_value = os.environ.get("SHOWWORK_COMMAND_TIMEOUT_SECONDS", "120")
@@ -632,7 +646,12 @@ def chk_command(c: dict, root: Path, *, evidence: dict | None = None,
     argv = c["argv"]
     expect = int(c.get("expect_exit", 0))
     script = (root / argv[1]).resolve()
-    run_argv = [sys.executable or "python", str(script), *argv[2:]]
+    # Run the init runner isolated (-I). Without it, .showwork/ is sys.path[0],
+    # so a planted .showwork/subprocess.py replaces the stdlib module the
+    # runner imports and fakes a pass. The test command it starts is not
+    # isolated.
+    isolate = ["-I"] if runs_default_runner else []
+    run_argv = [sys.executable or "python", *isolate, str(script), *argv[2:]]
     env = {**os.environ, VERIFYING_ENV: "1"}
     # Opt-in repository replay only. Arbitrary scripts may change state relevant
     # to the tests, so executing one invalidates previously shared suite output.
@@ -895,6 +914,11 @@ def chk_git_state(c: dict, root: Path) -> tuple[str, str]:
     return ("pass", "Git state matches: " + ", ".join(details))
 
 
+def chk_tests_intact(c: dict, root: Path) -> tuple[str, str]:
+    from .tests_intact import chk_tests_intact as compare_with_base
+    return compare_with_base(c, root)
+
+
 CHECKERS = {
     "file_exists": chk_file_exists,
     "file_contains": chk_file_contains,
@@ -904,6 +928,7 @@ CHECKERS = {
     "command": chk_command,
     "http_probe": chk_http_probe,
     "git_state": chk_git_state,
+    "tests_intact": chk_tests_intact,
 }
 
 

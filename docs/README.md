@@ -3,8 +3,8 @@
 - [Project-local host recipes](host-recipes.md): Codex skill, bounded native Stop
   observation, preview/uninstall and explicit actual-host proof limits.
 
-Start with the [README](../README.md). It demonstrates a failed close and
-recovery in an empty directory.
+Start with the [README](../README.md). It leads with `showwork init`, then a
+failed close and recovery in an empty directory.
 
 ## Learn by running it
 
@@ -20,6 +20,7 @@ recovery in an empty directory.
 ## Complete a task
 
 - [Gate CI on receipts](ci.md)
+- [Lock the checks and refuse weakened tests](locked-checks.md)
 - [Wrap agent commands](adapters.md)
 - [Keep concurrent writers separate](concurrency.md)
 - [Adopt showwork across repositories](fleet-adoption.md)
