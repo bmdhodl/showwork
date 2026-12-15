@@ -120,6 +120,11 @@ instead of forking or overwriting. If the lock cannot be taken within 10
 seconds, the append raises and the command exits non-zero. The write is
 lossless, or it fails loudly.
 
+On Windows the lock covers one byte far past the end of any ledger data.
+Windows byte-range locks are mandatory: a lock on the data would block every
+read of it, including the writer's own chain-head read. Readers such as
+`audit` and `verify` never wait on the lock.
+
 Fork-tolerant audit is unchanged. It still covers leftover shared files and
 git union-merges. It is not how same-machine simultaneous writes are made
 safe, and `--strict` is not a detector for a record that was never written.

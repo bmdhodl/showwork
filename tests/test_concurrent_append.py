@@ -143,6 +143,36 @@ def test_append_fails_loudly_when_lock_unavailable(tmp_path, monkeypatch):
         holder.wait(timeout=5)
 
 
+def test_held_append_lock_leaves_ledger_readable(tmp_path):
+    """REGRESSION: the Windows lock covered byte 0 of the ledger.
+
+    Windows byte-range locks are mandatory, so the writer's own chain-head
+    read through a second handle raised PermissionError, and every start,
+    claim and finish failed. Linux flock is advisory and hid this in CI.
+    """
+    import showwork.ledger as ledger
+
+    start_session(tmp_path, "readable")
+    record_claim(tmp_path, "readable", "seed")
+    path = session_claims_path(tmp_path, "readable")
+    expected_bytes = path.read_bytes()
+    assert expected_bytes
+    ledger._PREV_HASH_CACHE.pop(path.resolve(), None)
+    expected_prev = ledger._prev_hash(path)
+
+    fd = ledger._open_append_fd(path)
+    try:
+        ledger._acquire_exclusive_lock(fd, path, timeout=5)
+        try:
+            assert path.read_bytes() == expected_bytes
+            ledger._PREV_HASH_CACHE.pop(path.resolve(), None)
+            assert ledger._prev_hash(path) == expected_prev
+        finally:
+            ledger._release_exclusive_lock(fd)
+    finally:
+        os.close(fd)
+
+
 def test_concurrent_record_claim_keeps_all_records(tmp_path):
     """N parallel record_claim processes, released by a barrier.
 
@@ -153,6 +183,8 @@ def test_concurrent_record_claim_keeps_all_records(tmp_path):
     """
     session = "parallel"
     start_session(tmp_path, session)
+    # Make claims/ first: parallel first writers can race on that mkdir.
+    session_claims_path(tmp_path, session).parent.mkdir(parents=True, exist_ok=True)
     ready_dir = tmp_path / "ready"
     ready_dir.mkdir()
     barrier = tmp_path / "go"

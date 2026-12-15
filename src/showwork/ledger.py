@@ -498,11 +498,20 @@ def _windows_lock_api():
     return _WINDOWS_LOCK_API
 
 
+def _point_past_ledger_data(overlapped) -> None:
+    # Windows byte-range locks are mandatory: a lock on byte 0 blocks every
+    # read of it, including this writer's own chain-head read. Lock one byte
+    # far past any ledger data instead, so readers never wait on the lock.
+    overlapped.Offset = 0xFFFFFFFE
+    overlapped.OffsetHigh = 0x7FFFFFFF
+
+
 def _try_exclusive_lock(fd: int) -> None:
     if os.name == "nt":
         msvcrt, ctypes, overlapped_cls, lockfileex, _unlock = _windows_lock_api()
         handle = msvcrt.get_osfhandle(fd)
         overlapped = overlapped_cls()
+        _point_past_ledger_data(overlapped)
         if not lockfileex(
             handle,
             _LOCKFILE_EXCLUSIVE | _LOCKFILE_FAIL_IMMEDIATELY,
@@ -523,6 +532,7 @@ def _release_exclusive_lock(fd: int) -> None:
         msvcrt, ctypes, overlapped_cls, _lock, unlockfileex = _windows_lock_api()
         handle = msvcrt.get_osfhandle(fd)
         overlapped = overlapped_cls()
+        _point_past_ledger_data(overlapped)
         unlockfileex(handle, 0, 1, 0, ctypes.byref(overlapped))
         return
     import fcntl
