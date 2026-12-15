@@ -315,13 +315,21 @@ repository cannot read.
 The comparison is by count and name. A test rewritten to assert something
 weaker with the same counts, an assertion moved into an unchanged helper, an
 early `return`, a renamed test (read as a deletion), dynamic parametrization,
-and markers applied through an alias are outside this check. When that rewrite
-happens in the same session as a non-test code change, and a declared check
-covers the test file, verification MUST [test:
+and markers applied through an alias are outside this check. In a session
+that has a `session.lock` event or declares a `tests_intact` requirement,
+when that rewrite happens in the same session as a non-test code change, and
+a declared check covers the test file, verification MUST [test:
 tests/test_check_lock.py::test_rewritten_test_after_removing_behavior_is_refused]
 fail, name the test file and the check, and refuse a clean close with
-`tests_weakened`. Conftest hooks, fixtures and runner configuration are not
-test files; lock them instead.
+`tests_weakened`. The rewrite MUST [test:
+tests/test_check_lock.py::test_commit_before_finish_does_not_hide_a_rewrite]
+be judged against pinned commits only: each `tests_intact` base and the
+lock's `git_commit`, never the current `HEAD`. A session with neither is
+outside this rule, and an assertion updated together with the code there
+closes on its declared checks [test:
+tests/test_check_lock.py::test_unlocked_session_may_update_an_assertion_with_the_code].
+Conftest hooks, fixtures and runner configuration are not test files; lock
+them instead.
 
 ## Integrity chain (`spec-v0.2`)
 

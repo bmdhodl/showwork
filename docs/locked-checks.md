@@ -60,11 +60,15 @@ The lock hashes the script of each `command` requirement and every file a
 `--path` glob matches. Globs follow the [snapshot exclusion](snapshot-exclusions.md)
 rules; a glob that matches nothing is refused.
 
-When a declared check covers a test file (a `tests_intact` path, or a
-behavior `command` check) and that file's existing assertions were rewritten
-in the same session as non-test code, finish names the test file and the
-check. Adding a new test, or adding assertions to an existing test, is not
-a rewrite.
+In a locked session, or one that declares `tests_intact`: when a declared
+check covers a test file (a `tests_intact` path, or a behavior `command`
+check) and that file's existing assertions were rewritten in the same
+session as non-test code, finish names the test file and the check. Adding
+a new test, or adding assertions to an existing test, is not a rewrite.
+The rewrite is judged against pinned commits only: each `tests_intact` base
+and the commit `lock` recorded. A commit made before `finish` does not hide
+it. A session that neither locks nor declares `tests_intact` can update an
+assertion together with the code; its declared checks still have to pass.
 
 ## Limits
 

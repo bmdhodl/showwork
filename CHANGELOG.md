@@ -12,9 +12,12 @@ All notable changes to showwork are recorded here.
   claim names the file. `tests_intact` pins a base commit and compares Python
   test files with `ast`: a deleted test file or test, a new skip or xfail
   marker, or fewer assertions or literal parametrize cases fail with
-  `tests_weakened`. Adding tests passes. If a test file covered by a declared
-  check is rewritten in the same session as the code, finish refuses and
-  names the test file and the check. Finish events of a locked session carry
+  `tests_weakened`. Adding tests passes. In a locked or `tests_intact`
+  session, if a test file covered by a declared check is rewritten in the
+  same session as the code, finish refuses and names the test file and the
+  check. That rewrite is judged against pinned commits, never the current
+  `HEAD`, so a commit before finish does not hide it. Other sessions can
+  update an assertion with the code. Finish events of a locked session carry
   `lock_check`. Both readers accept the new event and check type, and the
   badge reruns the lock's file comparison. Counts are not meaning: a weaker
   assertion with the same count still passes `tests_intact` alone. See

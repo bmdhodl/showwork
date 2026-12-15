@@ -182,6 +182,46 @@ def test_rewritten_test_after_removing_behavior_is_refused(tmp_path, capsys):
     assert "tests/test_monitor.py" in err or "tests/test_monitor.py" in unverified
 
 
+def test_unlocked_session_may_update_an_assertion_with_the_code(tmp_path):
+    # REGRESSION: the rewrite rule ran in every session with a command check,
+    # so ordinary work that changed a value and its assertion was refused.
+    root = _repo(tmp_path, monitor=True)
+    assert _cli(root, "start", "--session", "plain") == 0
+    assert _cli(root, "require", "--session", "plain", "--id", "suite", "--scope", "behavior",
+                "--description", "the suite passes", "--type", "command",
+                "--command-arg", "python", "--command-arg", "scripts/run_tests.py",
+                "--expect-exit", "0", "--stdout-contains", "passed") == 0
+    (root / "app.py").write_text("def monitor_enabled():\n    return False\n", encoding="utf-8")
+    (root / "tests" / "test_monitor.py").write_text(
+        MONITOR_TEST.replace("is True", "is False"), encoding="utf-8")
+    _claim_edit(root, "plain", "app.py", "return False")
+    _claim_edit(root, "plain", "tests/test_monitor.py", "is False")
+    assert _cli(root, "finish", "--session", "plain", "--status", "ok") == 0
+    close = _last_event(root, "plain")
+    assert close["event"] == "session.finish"
+    assert close["outcome"]["verdict"] == "VERIFIED"
+
+
+def test_commit_before_finish_does_not_hide_a_rewrite(tmp_path, capsys):
+    # REGRESSION: with no tests_intact base, the rewrite was compared with the
+    # current HEAD, so committing the rewritten test before finish hid it.
+    root = _repo(tmp_path, monitor=True)
+    _owner_locks(root, "early-commit", intact=False)
+    (root / "app.py").write_text("def monitor_enabled():\n    return False\n", encoding="utf-8")
+    (root / "tests" / "test_monitor.py").write_text(
+        "def test_monitor_present():\n    assert True\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "rewrite")
+    _claim_edit(root, "early-commit", "app.py", "return False")
+    _claim_edit(root, "early-commit", "tests/test_monitor.py", "assert True")
+    assert _cli(root, "finish", "--session", "early-commit", "--status", "ok") == 2
+    refused = _last_event(root, "early-commit")
+    assert refused["refuse_reason"] == "tests_weakened"
+    assert "test file tests/test_monitor.py covered by check 'suite' was edited" in json.dumps(
+        refused["claims_unverified"])
+    assert "tests_weakened" in capsys.readouterr().err
+
+
 def test_edited_locked_check_is_refused_even_when_claimed(tmp_path, capsys):
     root = _repo(tmp_path)
     _owner_locks(root, "edit-runner")

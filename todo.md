@@ -4,7 +4,8 @@
 
 - [x] `showwork lock` freezes declared requirements and their files
 - [x] `tests_intact` refuses deleted tests, new skip/xfail, and assertion drops
-- [x] Same-session rewrite of a covered test plus code change is REFUSED
+- [x] Same-session rewrite of a covered test plus code change is REFUSED in a
+  locked or `tests_intact` session, judged against pinned commits only
 - [x] Honest session that adds tests still PASSes
 - [ ] Owner review of the fresh PR that supersedes #182 (no merge/publish)
 

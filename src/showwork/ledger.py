@@ -799,8 +799,12 @@ def verify_session(root: str | Path | None = None, session: str = "", *,
             undeclared, matched = split_base_matches(rt, undeclared, base_revision)
             state["base_matches"] = {"revision": base_revision, "paths": matched}
         extra += undeclared
+        from .lock import LOCK_EVENT
         from .tests_intact import covered_edit_results
-        extra += covered_edit_results(rt, requirement_records(rt, session), start, snap_path)
+        lock_event = next((row for row in session_rows
+                           if row.get("event") == LOCK_EVENT), None)
+        extra += covered_edit_results(rt, requirement_records(rt, session), start,
+                                      snap_path, lock=lock_event)
     state = merge_undeclared(state, extra)
     state["outcome"] = outcome_summary(state)
     return state

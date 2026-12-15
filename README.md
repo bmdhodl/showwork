@@ -153,9 +153,10 @@ script plus the globs you name. After that, `finish`, `verify` and `gate`
 refuse with `locked_checks_changed` when a locked file or requirement changed,
 and with `tests_weakened` when `tests_intact` finds a deleted test file or
 test, a new skip or xfail, or fewer assertions or parametrize cases than at
-the pinned commit (`HEAD` when the requirement was declared). If a test file
-covered by a declared check is rewritten in the same session as the code,
-the refusal names that test file and the check. Adding tests passes. See
+the pinned commit (`HEAD` when the requirement was declared). In a locked
+or `tests_intact` session, a test file covered by a declared check and
+rewritten in the same session as the code is refused, and the refusal names
+that test file and the check. Adding tests passes. See
 [locked checks](docs/locked-checks.md).
 
 ## Limits and trust
@@ -176,9 +177,10 @@ of the actual outcome.
   (pytest and unittest conventions only). A test rewritten to assert something
   weaker with the same count still passes that check alone, as does an
   assertion weakened inside a helper, an early `return`, or a marker applied
-  through an alias. A renamed test reads as a deletion. If that rewritten
-  test file is covered by a declared check and non-test code also changed in
-  the same session, finish refuses and names the test file and the check.
+  through an alias. A renamed test reads as a deletion. In a locked or
+  `tests_intact` session, if that rewritten test file is covered by a
+  declared check and non-test code also changed in the same session, finish
+  refuses and names the test file and the check.
   Lock conftest files, fixtures and runner configuration; `tests_intact` does
   not read them.
 - A lock lives in the same agent-writable ledger. It catches changes made

@@ -8,9 +8,12 @@ unittest naming conventions only, and a rewrite that keeps every count (for
 example a weaker assertion in place of a stronger one) still passes this check
 alone.
 
-When a test file covered by a declared check is rewritten in the same session
-as non-test code, `covered_edit_results` refuses and names the test file and
-the check. Adding tests without rewriting existing assertions still passes.
+The same-session rule is opt-in. When a session is locked or declares a
+`tests_intact` requirement, and a test file covered by a declared check is
+rewritten in the same session as non-test code, `covered_edit_results`
+refuses and names the test file and the check. The rewrite is judged against
+pinned commits only: each `tests_intact` base and the commit the lock
+recorded. Adding tests without rewriting existing assertions still passes.
 """
 
 from __future__ import annotations
@@ -301,25 +304,37 @@ def _source_at_bases(root: Path, rel: str, bases: list[str]) -> str | None:
     return None
 
 
-def _bases_for_session(root: Path, requirements: list[dict]) -> list[str]:
+def _bases_for_session(requirements: list[dict], lock: dict | None) -> list[str]:
+    """Pinned commits only: each tests_intact base, then the lock's commit.
+
+    The current HEAD is never a base. A commit made before finish would make
+    the rewritten test its own base and hide the rewrite.
+    """
     bases = []
     for row in requirements:
         check = row.get("check") or {}
         if check.get("type") == "tests_intact" and isinstance(check.get("base"), str):
             bases.append(check["base"])
-    try:
-        head = _git(root, ["rev-parse", "HEAD"]).decode("ascii", "replace").strip()
-    except ValueError:
-        head = ""
-    if head:
-        bases.append(head)
+    commit = lock.get("git_commit") if isinstance(lock, dict) else None
+    if isinstance(commit, str) and BASE_RE.fullmatch(commit):
+        bases.append(commit)
     return bases
 
 
 def covered_edit_results(root: Path, requirements: list[dict],
-                         start: dict | None, snapshot_path: Path) -> list[dict]:
-    """Refuse when a covered test was rewritten in the same session as the code."""
+                         start: dict | None, snapshot_path: Path,
+                         lock: dict | None = None) -> list[dict]:
+    """Refuse when a covered test was rewritten in the same session as the code.
+
+    Opt-in: only a locked session, or one that declares tests_intact. In any
+    other session, updating an assertion together with the code is ordinary
+    work, and the declared command check still has to pass.
+    """
     if not requirements or not isinstance(start, dict):
+        return []
+    opted_in = isinstance(lock, dict) or any(
+        (row.get("check") or {}).get("type") == "tests_intact" for row in requirements)
+    if not opted_in:
         return []
     from .snapshot import capture_tree, exclusion_scope, read_snapshot
     meta = start.get("tree_snapshot")
@@ -337,7 +352,7 @@ def covered_edit_results(root: Path, requirements: list[dict],
     code_changed = [rel for rel in changed if not is_test_file(rel)]
     if not test_changed or not code_changed:
         return []
-    bases = _bases_for_session(root, requirements)
+    bases = _bases_for_session(requirements, lock)
     rows = []
     seen: set[tuple[str, str]] = set()
     for rel in sorted(test_changed):
