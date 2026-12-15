@@ -3,6 +3,18 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- `showwork init` detects an obvious test command (pytest, `npm test`,
+  `go test ./...`, `cargo test`) and writes a default contract that `start`
+  applies, so `finish` can PASS or REFUSE without a handwritten `require` /
+  `claim`. If nothing is detected, it says so and writes no contract.
+  Existing config is still skipped unless `--force` (#178).
+  The session's hash-chained requirement holds the detected command, so an
+  edit to `.showwork/contract.json` after `start` cannot change the check.
+  A close refuses when `.showwork/run_default_check.py` differs from the
+  packaged template. The runner finds `npm` and other programs on `PATH`,
+  so `npm.cmd` runs on Windows. showwork runs the runner with `python -I`,
+  so a module planted in `.showwork/` (for example `subprocess.py`) cannot
+  replace one the runner imports and fake a pass.
 - A failed `command` check now shows a bounded, redacted tail of each stream
   that has output. Before, any text on stderr hid stdout, so a one-line
   warning hid pytest's failure, which pytest prints on stdout (#174).
