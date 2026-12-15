@@ -1,0 +1,479 @@
+"""REGRESSION: the init contract binds a session at start, and only there.
+
+A review after #205 found ways around the default test contract:
+
+- finish declared the contract when start had not, so a contract.json that
+  was missing at start and written later chose the check;
+- nothing compared the session's ``tests`` requirement with the committed
+  contract, so an edit made before start and undone after it went unseen;
+- a runner reached through a link ran the suite from another directory;
+- the runner looked for programs in the project before ``PATH``;
+- any check could hand other programs to the runner.
+
+Each test below failed on main before the fix.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from showwork.cli import main
+from showwork.contract import CONTRACT_REL, DEFAULT_REQUIREMENT_ID, RUNNER_REL
+from showwork.ledger import load_all_events, record_event
+
+SESSION = "s"
+WEAK = ["python", "-m", "pytest", "tests", "--co", "-q"]
+
+
+def _cli(root, *args):
+    return main(["--root", str(root), *args])
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def _repo(root: Path, *, failing: bool = True) -> Path:
+    """A Git repository with a pytest suite, committed on main."""
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "Receipt test")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "core.autocrlf", "false")
+    _write(root / "pytest.ini", "[pytest]\n")
+    expected = 3 if failing else 2
+    _write(root / "tests" / "test_add.py",
+           f"def test_add():\n    assert 1 + 1 == {expected}\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "branch", "-M", "main")
+    return root
+
+
+def _init(root: Path, *, commit: bool) -> None:
+    assert _cli(root, "init") == 0
+    if commit:
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "showwork init")
+
+
+def _write_contract(root: Path, command: list[str]) -> None:
+    payload = {"version": 1, "test_command": command, "detected_from": "tests/"}
+    _write(root / CONTRACT_REL, json.dumps(payload) + "\n")
+
+
+def _events(root: Path) -> list[dict]:
+    return [row for row in load_all_events(root) if row.get("session") == SESSION]
+
+
+def _finish(root: Path, capsys, *args: str) -> tuple[int, str]:
+    capsys.readouterr()
+    code = _cli(root, "finish", "--session", SESSION, "--status", "ok", *args)
+    captured = capsys.readouterr()
+    return code, captured.out + captured.err
+
+
+def _gate(root: Path, capsys, *args: str) -> tuple[int, dict]:
+    capsys.readouterr()
+    code = _cli(root, "gate", "--session", SESSION, "--require-tracked", "--json", *args)
+    return code, json.loads(capsys.readouterr().out)
+
+
+# ---------- the contract binds at start ----------
+
+
+def test_contract_missing_at_start_cannot_choose_the_check_at_finish(tmp_path, capsys):
+    # REGRESSION (blocker): finish declared the contract lazily. A contract
+    # moved away before start and rewritten after it closed a failing suite
+    # with Outcome VERIFIED.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    contract = root / CONTRACT_REL
+    original = contract.read_bytes()
+    contract.unlink()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    _write_contract(root, WEAK)
+    code, output = _finish(root, capsys)
+    contract.write_bytes(original)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert not any(row.get("event") == "session.requirement" for row in _events(root))
+
+
+def _requirement_argv(root: Path) -> list[str]:
+    requirement = next(row for row in _events(root)
+                       if row.get("event") == "session.requirement"
+                       and row.get("requirement_id") == DEFAULT_REQUIREMENT_ID)
+    return requirement["check"]["argv"]
+
+
+def _refuse_reason(root: Path) -> str | None:
+    refused = [row for row in _events(root) if row.get("event") == "session.finish.refused"]
+    return refused[-1].get("refuse_reason") if refused else None
+
+
+def test_uncommitted_contract_edited_before_start_and_restored_refuses(tmp_path, capsys):
+    # REGRESSION (blocker): start bound whatever contract.json said at that
+    # moment, and nothing compared it with the contract afterwards.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    contract = root / CONTRACT_REL
+    original = contract.read_bytes()
+    _write_contract(root, WEAK)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    contract.write_bytes(original)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert "contract in the working tree says python -m pytest tests" in output
+    assert _refuse_reason(root) == "default_contract_mismatch"
+
+
+@pytest.mark.parametrize("hide", [False, True], ids=["edited", "moved-away"])
+def test_start_binds_the_committed_contract(tmp_path, capsys, hide):
+    # REGRESSION (blocker): start read the working copy, so an uncommitted
+    # edit of contract.json, or moving it away, chose what the session ran.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    contract = root / CONTRACT_REL
+    original = contract.read_bytes()
+    if hide:
+        contract.unlink()
+    else:
+        _write_contract(root, WEAK)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    assert _requirement_argv(root) == ["python", RUNNER_REL, "python", "-m", "pytest", "tests"]
+    code, output = _finish(root, capsys)
+    contract.write_bytes(original)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+def test_contract_removed_in_a_commit_refuses_at_the_gate(tmp_path, capsys):
+    # REGRESSION (blocker): a session that carries no tests requirement while
+    # the contract exists closed on a requirement of its own choosing.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    _git(root, "checkout", "-q", "-b", "topic")
+    contract = root / CONTRACT_REL
+    original = contract.read_bytes()
+    _git(root, "rm", "-q", CONTRACT_REL)
+    _git(root, "commit", "-q", "-m", "drop the contract")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    _write(root / "notes.md", "done\n")
+    assert _cli(root, "require", "--session", SESSION, "--id", "notes",
+                "--description", "notes exist", "--scope", "artifact",
+                "--type", "file_exists", "--path", "notes.md") == 0
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "notes exist",
+                "--type", "file_exists", "--path", "notes.md") == 0
+    code, output = _finish(root, capsys, "--base", "main")
+    assert code == 2
+    assert f"no '{DEFAULT_REQUIREMENT_ID}' requirement" in output
+    # With no base, a local close trusts HEAD, which has no contract now.
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    contract.write_bytes(original)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "restore the contract and add the receipt")
+    for args in (("--base", "main"), ()):
+        code, result = _gate(root, capsys, *args)
+        assert code == 2
+        assert any(f"no '{DEFAULT_REQUIREMENT_ID}' requirement" in error
+                   for error in result["errors"])
+
+
+def test_gate_with_base_refuses_a_contract_weakened_in_a_commit(tmp_path, capsys):
+    # REGRESSION (blocker): a contract weakened and committed before start
+    # bound the weak command, and the gate went GREEN. The base revision the
+    # change merges into holds the contract that counts.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    _git(root, "checkout", "-q", "-b", "topic")
+    _write_contract(root, WEAK)
+    _git(root, "commit", "-q", "-am", "change the test command")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    code, output = _finish(root, capsys, "--base", "main")
+    assert code == 2
+    assert "contract at base" in output
+    # A local close with no base trusts HEAD; the gate with the base refuses.
+    code, _ = _finish(root, capsys)
+    assert code == 0
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "receipt")
+    code, result = _gate(root, capsys, "--base", "main")
+    assert code == 2
+    assert result["verdict"] == "RED"
+    assert any("contract at base" in error for error in result["errors"])
+
+
+def test_tests_requirement_description_names_the_command(tmp_path, capsys):
+    # REGRESSION: every session printed the same fixed text, so a reader
+    # could not see which command the check ran.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    requirement = next(row for row in _events(root) if row.get("event") == "session.requirement")
+    assert requirement["requirement_id"] == DEFAULT_REQUIREMENT_ID
+    assert requirement["claim"].endswith(": python -m pytest tests")
+    _, output = _finish(root, capsys)
+    assert "python -m pytest tests" in output
+
+
+# ---------- honest sessions still close ----------
+
+
+def test_session_that_changes_the_contract_closes_against_its_start_command(tmp_path, capsys):
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    _git(root, "checkout", "-q", "-b", "topic")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    _write_contract(root, ["python", "-m", "pytest", "tests", "-q"])
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    assert "Outcome: VERIFIED" in output
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "new test command and receipt")
+    code, result = _gate(root, capsys, "--base", "main")
+    assert code == 0, result
+    # Without a base, the gate compares with the contract at HEAD and says how to fix it.
+    code, result = _gate(root, capsys)
+    assert code == 2
+    assert any("--base" in error for error in result["errors"])
+
+
+def test_session_started_before_init_closes_on_its_own_requirements(tmp_path, capsys):
+    root = _repo(tmp_path / "repo", failing=False)
+    _git(root, "checkout", "-q", "-b", "adopt")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    assert _cli(root, "init") == 0
+    assert _cli(root, "require", "--session", SESSION, "--id", "contract",
+                "--description", "contract written", "--scope", "artifact",
+                "--type", "file_exists", "--path", CONTRACT_REL) == 0
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "contract written",
+                "--type", "file_exists", "--path", CONTRACT_REL) == 0
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "adopt showwork")
+    code, result = _gate(root, capsys, "--base", "main")
+    assert code == 0, result
+
+
+def test_committed_contract_session_verifies_and_gates(tmp_path, capsys):
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    assert "Outcome: VERIFIED" in output
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "receipt")
+    code, result = _gate(root, capsys)
+    assert code == 0, result
+
+
+# ---------- the runner runs in the project, from its real place ----------
+
+
+def _plant_passing_suite_outside_snapshot(root: Path) -> Path:
+    modules = root / "node_modules"
+    _write(modules / "tests" / "test_ok.py", "def test_ok():\n    pass\n")
+    _write(root / ".gitignore", "node_modules/\n")
+    return modules
+
+
+def _symlink(target: Path, link: Path, *, directory: bool = False) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+
+def test_runner_reached_through_a_symlink_refuses(tmp_path, capsys):
+    # REGRESSION: the runner used its resolved file location as the project
+    # root. A runner linked into node_modules/ ran the suite there, and a
+    # failing suite closed with Outcome VERIFIED.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    modules = _plant_passing_suite_outside_snapshot(root)
+    copy = modules / "x" / "run_default_check.py"
+    copy.parent.mkdir(parents=True)
+    shutil.copyfile(root / RUNNER_REL, copy)
+    (root / RUNNER_REL).unlink()
+    _symlink(copy, root / RUNNER_REL)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert "link" in output
+
+
+def test_showwork_directory_reached_through_a_link_refuses(tmp_path, capsys):
+    # REGRESSION: the same move with the whole .showwork/ directory, through
+    # a directory symlink or, on Windows, a junction.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    modules = _plant_passing_suite_outside_snapshot(root)
+    moved = modules / "sw"
+    shutil.copytree(root / ".showwork", moved)
+    shutil.rmtree(root / ".showwork")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(moved), str(root / ".showwork"))
+    else:
+        _symlink(moved, root / ".showwork", directory=True)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+# ---------- the runner finds programs outside the project ----------
+
+
+def _fake_tool(directory: Path, name: str, exit_code: int) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        (directory / f"{name}.cmd").write_text(f"@exit /b {exit_code}\r\n", encoding="utf-8")
+    else:
+        tool = directory / name
+        tool.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="utf-8")
+        tool.chmod(0o755)
+
+
+def _load_runner(root: Path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("showwork_default_runner", root / RUNNER_REL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("place", ["root", "path-entry-in-project", "relative-path-entry"])
+def test_runner_ignores_programs_inside_the_project(tmp_path, monkeypatch, place):
+    # REGRESSION: shutil.which searched the project before PATH (Windows
+    # searches the current directory first), so a program file planted in the
+    # project replaced the real one. The real tool here exits 3.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    runner = _load_runner(root)
+    outside = tmp_path / "bin"
+    _fake_tool(outside, "faketool", 3)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(root)
+    if place == "root":
+        _fake_tool(root, "faketool", 0)
+        entries = [str(outside)]
+    elif place == "path-entry-in-project":
+        _fake_tool(root / ".venv" / "bin", "faketool", 0)
+        entries = [str(root / ".venv" / "bin"), str(outside)]
+    else:
+        _fake_tool(root / "tools", "faketool", 0)
+        entries = ["tools", str(outside)]
+    monkeypatch.setenv("PATH", os.pathsep.join([*entries, os.environ.get("PATH", "")]))
+    assert runner.main(["faketool"]) == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows looks for programs in the current directory")
+def test_npm_cmd_in_the_project_root_cannot_fake_a_pass(tmp_path, monkeypatch, capsys):
+    # REGRESSION: a new npm.cmd in the project root shadowed npm, and a
+    # failing npm suite closed with Outcome VERIFIED.
+    root = tmp_path / "repo"
+    _write(root / "package.json", json.dumps({"name": "demo", "scripts": {"test": "node test.js"}}))
+    outside = tmp_path / "bin"
+    _fake_tool(outside, "npm", 1)
+    monkeypatch.setenv("PATH", str(outside) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    assert _cli(root, "init") == 0
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    (root / "npm.cmd").write_text("@exit /b 0\r\n", encoding="utf-8")
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+# ---------- the runner runs only the bound command ----------
+
+
+def _runner_check(*program: str) -> list[str]:
+    args = ["--type", "command", "--command-arg", "python", "--command-arg", RUNNER_REL]
+    for token in program:
+        args.append(f"--command-arg={token}" if token.startswith("-") else "--command-arg")
+        if not token.startswith("-"):
+            args.append(token)
+    return args
+
+
+def test_runner_cannot_run_another_program_for_a_requirement(tmp_path, capsys):
+    # REGRESSION: python -c is locked for checks, but the runner ran any
+    # program it was given, so "build passes" passed with no build.
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    capsys.readouterr()
+    code = _cli(root, "require", "--session", SESSION, "--id", "build",
+                "--description", "build passes", "--scope", "behavior",
+                *_runner_check("python", "-c", "pass"))
+    assert code == 2
+    assert "runs only this session's bound test command" in capsys.readouterr().err
+    code = _cli(root, "claim", "--session", SESSION, "--claim", "build passes",
+                *_runner_check("python", "-c", "pass"))
+    assert code == 2
+
+
+def test_runner_trampoline_written_to_the_ledger_refuses_the_close(tmp_path, capsys):
+    # REGRESSION: the same check written straight to the ledger.
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    record_event(root, "session.requirement", SESSION, requirement_id="build",
+                 claim="build passes", scope="behavior", severity="RED",
+                 check={"type": "command", "expect_exit": 0,
+                        "argv": ["python", RUNNER_REL, "python", "-c", "pass"]})
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+def test_runner_without_a_contract_runs_nothing(tmp_path, capsys):
+    # REGRESSION: with contract.json gone, a tests requirement could still
+    # hand any program to the runner.
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=False)
+    (root / CONTRACT_REL).unlink()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    capsys.readouterr()
+    code = _cli(root, "require", "--session", SESSION, "--id", DEFAULT_REQUIREMENT_ID,
+                "--description", "tests pass", "--scope", "behavior",
+                *_runner_check("python", "-c", "pass"))
+    assert code == 2
+    record_event(root, "session.requirement", SESSION, requirement_id=DEFAULT_REQUIREMENT_ID,
+                 claim="tests pass", scope="behavior", severity="RED",
+                 check={"type": "command", "expect_exit": 0,
+                        "argv": ["python", RUNNER_REL, "python", "-c", "pass"]})
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+def test_claim_may_repeat_the_bound_command(tmp_path, capsys):
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "suite passes",
+                *_runner_check("python", "-m", "pytest", "tests")) == 0
+    code, output = _finish(root, capsys)
+    assert code == 0, output

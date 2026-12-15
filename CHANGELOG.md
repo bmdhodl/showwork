@@ -3,6 +3,25 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- The default test contract from `showwork init` now binds a session at
+  `start` only, and verification holds the session to the committed contract
+  (#205 follow-up). `start` binds the contract committed at `HEAD`, or the
+  working copy when no commit holds one; `finish` no longer declares it.
+  `verify --session`, `finish` and `gate` read the contract at `--base` when
+  given, else at `HEAD`, and fail with `refuse_reason:
+  default_contract_mismatch` when the session has no `tests` requirement or
+  that requirement runs a different command. The requirement description now
+  ends with the exact command. A session that changes the contract closes
+  against the command it started with; after that change is committed, gate
+  it with `--base`. The runner refuses a link or junction for itself or
+  `.showwork/`, runs the command in the project root that the checker sets,
+  and finds programs only through absolute `PATH` entries outside the
+  project, so a program file in the project cannot replace `npm`, `go` or
+  `cargo` on Windows. Only the session's `tests` requirement chooses the
+  runner's arguments; `require`, `claim` and verification refuse any other
+  command through it. Projects that ran `init` before this change need
+  `showwork init --force`, because the runner template changed. SPEC.md
+  documents the contract.
 - New `showwork lock` and `tests_intact` check type refuse a clean close when
   the agent moved its own finish line (#179). `lock` records a `session.lock`
   event with the requirements digest and the SHA-256 of each command script

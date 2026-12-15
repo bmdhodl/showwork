@@ -636,6 +636,10 @@ def record_claim(root: Path, session: str, claim: str, check: dict | None = None
         shape_err = validate_check_shape(check, root)
         if shape_err is not None:
             raise ValueError(shape_err)
+        from .contract import runner_use_error
+        runner_err = runner_use_error(root, session, None, check)
+        if runner_err is not None:
+            raise ValueError(runner_err)
     rec: dict = {"session": session, "ts": _now(), "claim": claim,
                  "severity": severity.upper()}
     if check is not None:
@@ -955,6 +959,11 @@ def verify_session(root: str | Path | None = None, session: str = "", *,
                            if row.get("event") == LOCK_EVENT), None)
         extra += covered_edit_results(rt, requirement_records(rt, session), start,
                                       snap_path, lock=lock_event)
+    # The init contract binds at start; the committed contract (at the base
+    # when given, else at HEAD) decides whether this session still carries it.
+    from .contract import contract_results
+    extra += contract_results(rt, requirement_records(rt, session), claims,
+                              base_revision=base_revision)
     state = merge_undeclared(state, extra)
     state["outcome"] = outcome_summary(state)
     return state
@@ -1077,4 +1086,6 @@ def weakened_reason(state: dict) -> str | None:
         return "locked_checks_changed"
     if any(r.get("type") in {"tests_intact", "covered_test"} for r in failed):
         return "tests_weakened"
+    if any(r.get("type") == "default_contract" for r in failed):
+        return "default_contract_mismatch"
     return None

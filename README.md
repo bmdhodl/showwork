@@ -141,6 +141,11 @@ command was found), Cursor rule, Claude Code Stop hook, and CI draft at
 when ready. The Stop hook observes results; the explicit finish or CI gate
 enforces a close.
 
+Commit the contract and its runner. `start` binds the committed test command
+to the session, and `finish` and `gate` refuse a session that does not carry
+it. In CI the gate reads the contract at the pull request's base. To change the
+command, commit the new contract, then start new sessions.
+
 [Cursor walkthrough](docs/walks/cursor.md) ·
 [Claude Code adapter](docs/claude-code.md) ·
 [CI setup](docs/ci.md)

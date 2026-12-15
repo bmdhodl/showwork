@@ -631,12 +631,17 @@ def chk_command(c: dict, root: Path, *, evidence: dict | None = None,
     if shape_err is not None:
         return ("error", shape_err)
     # The init runner lives in .showwork/, which the tree snapshot skips, so
-    # an edit to it is not an undeclared change. Refuse it before it runs.
-    from .contract import RUNNER_CHANGED, is_default_runner, runner_matches_template
-    default_runner = (root / c["argv"][1]).resolve()
-    runs_default_runner = is_default_runner(root, default_runner)
-    if runs_default_runner and not runner_matches_template(default_runner):
-        return ("fail", RUNNER_CHANGED)
+    # an edit to it is not an undeclared change. Refuse it before it runs, and
+    # refuse a runner that a link moves out of the project root.
+    from .contract import (RUNNER_CHANGED, RUNNER_REL, runner_location_error,
+                           runner_matches_template, runs_default_runner as _runs_runner)
+    runs_default_runner = _runs_runner(root, c)
+    if runs_default_runner:
+        location_error = runner_location_error(root)
+        if location_error is not None:
+            return ("fail", location_error)
+        if not runner_matches_template(root.resolve() / RUNNER_REL):
+            return ("fail", RUNNER_CHANGED)
     # Runner policy, rather than a mutable claim, chooses the execution budget.
     # Keep a finite upper bound and reject malformed settings before execution.
     timeout_value = os.environ.get("SHOWWORK_COMMAND_TIMEOUT_SECONDS", "120")

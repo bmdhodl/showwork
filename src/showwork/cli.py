@@ -686,8 +686,12 @@ def main(argv: list[str] | None = None) -> int:
             warn = command_stdout_warning(check) if check.get("type") == "command" else None
             if warn:
                 print(f"warning: {warn}", file=sys.stderr)
-        record_claim(root, args.session, args.claim, check=check,
-                     severity=args.severity, artifact=args.artifact)
+        try:
+            record_claim(root, args.session, args.claim, check=check,
+                         severity=args.severity, artifact=args.artifact)
+        except ValueError as exc:
+            print(f"claim rejected: {exc}", file=sys.stderr)
+            return 2
         print("claim recorded" + ("" if check else " (no check: recorded, not verifiable)"))
         return 0
 
@@ -731,7 +735,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "finish":
         try:
-            apply_default_contract(root, args.session)
+            # finish never declares the init contract; only start binds it.
+            # Verification refuses a session that lacks the committed contract.
             code, state = finish_session(root, args.session, status=args.status,
                                          no_verify=args.no_verify, note=args.note,
                                          checks_only=args.checks_only, base=args.base)

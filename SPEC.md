@@ -831,6 +831,92 @@ and MUST [test:
 tests/test_outcomes.py::test_doctor_reports_actual_import_and_metadata_mismatch]
 return a nonzero status when versions disagree.
 
+## Default test contract (`showwork init`)
+
+`showwork init` writes `.showwork/contract.json` and the runner
+`.showwork/run_default_check.py` when it detects an obvious test command:
+
+```json
+{"version":1,"test_command":["python","-m","pytest","tests"],"detected_from":"tests/"}
+```
+
+The contract is project configuration, not a ledger record. `start` binds it
+as an ordinary `session.requirement` with `requirement_id` `tests`, scope
+`behavior` and the check
+`{"type":"command","argv":["python",".showwork/run_default_check.py",<test_command>],"expect_exit":0}`.
+`start` MUST [test:
+tests/test_contract_binding.py::test_start_binds_the_committed_contract] bind
+the contract committed at `HEAD` when there is one, and the working copy only
+when no commit holds a contract. Only `start` binds it: `finish` MUST [test:
+tests/test_contract_binding.py::test_contract_missing_at_start_cannot_choose_the_check_at_finish]
+never declare the contract. The requirement description MUST [test:
+tests/test_contract_binding.py::test_tests_requirement_description_names_the_command]
+end with the exact command.
+
+`verify --session`, `finish` and `gate` hold the session to the committed
+contract: the one at the base revision when the caller gives one (see the
+base-revision policy), else the one at `HEAD`. When a committed contract
+exists, they MUST [test:
+tests/test_contract_binding.py::test_contract_removed_in_a_commit_refuses_at_the_gate]
+fail RED when the session has no `tests` requirement, and MUST [test:
+tests/test_contract_binding.py::test_gate_with_base_refuses_a_contract_weakened_in_a_commit]
+fail RED when that requirement is not the check the committed contract
+produces. When no commit holds a contract, a `tests` requirement that runs the
+runner MUST [test:
+tests/test_contract_binding.py::test_uncommitted_contract_edited_before_start_and_restored_refuses]
+match the working copy and MUST [test:
+tests/test_contract_binding.py::test_runner_without_a_contract_runs_nothing]
+fail when there is no contract. A session that changes the contract MUST [test:
+tests/test_contract_binding.py::test_session_that_changes_the_contract_closes_against_its_start_command]
+close against the command it started with; after that change is committed,
+only a gate with the base it merges into accepts it. A session that started
+before any contract existed MAY [test:
+tests/test_contract_binding.py::test_session_started_before_init_closes_on_its_own_requirements]
+close on its own requirements. A Git read that fails fails the check. Git reads
+ignore replace refs. The rows have type `default_contract`; they are synthetic,
+never satisfy minimum proof, and a `--base` excuses none of them. A refused
+close MUST [test:
+tests/test_contract_binding.py::test_uncommitted_contract_edited_before_start_and_restored_refuses]
+record `refuse_reason: default_contract_mismatch` when such a row fails and no
+lock or `tests_intact` row does.
+
+A command check whose script is the runner, by its path or through a link,
+is a runner check. Verification MUST [test:
+tests/test_init_contract.py::test_runner_edit_after_start_refuses_the_close]
+fail a runner check when the runner differs from the packaged template (LF/CRLF
+conversion aside). It MUST [test:
+tests/test_contract_binding.py::test_runner_reached_through_a_symlink_refuses]
+fail it when the runner is a link, and MUST [test:
+tests/test_contract_binding.py::test_showwork_directory_reached_through_a_link_refuses]
+fail it when `.showwork/` is a link or junction. It MUST [test:
+tests/test_init_contract.py::test_module_planted_next_to_runner_cannot_fake_a_pass]
+start the runner with `python -I`. The runner runs the test command as an
+argv list in the directory the command checker sets, the project root. A
+Python name runs showwork's own interpreter. The runner MUST [test:
+tests/test_contract_binding.py::test_runner_ignores_programs_inside_the_project]
+find any other program only through absolute `PATH` entries and skip a match
+that resolves inside the project. A program file in the project root MUST [test:
+tests/test_contract_binding.py::test_npm_cmd_in_the_project_root_cannot_fake_a_pass]
+not replace the program on `PATH`, including on Windows, where a plain lookup
+searches the current directory first.
+
+Only the session's `tests` requirement chooses the runner's arguments. `require`
+and `claim` MUST [test:
+tests/test_contract_binding.py::test_runner_cannot_run_another_program_for_a_requirement]
+reject any other runner check whose arguments differ from it. Verification
+MUST [test:
+tests/test_contract_binding.py::test_runner_trampoline_written_to_the_ledger_refuses_the_close]
+fail such a check written to the ledger directly. A check that repeats the
+bound command MAY [test:
+tests/test_contract_binding.py::test_claim_may_repeat_the_bound_command] pass.
+
+The binding trusts the committed contract. Without a base, a contract changed
+in a commit before `start` changes what a local close runs. A gate with the
+pull request's base revision refuses that session. A contract that no commit
+holds yet, such as one added in the same pull request, binds as written:
+review it when it is first committed. The contract decides which command
+runs; it does not judge whether the suite covers the request.
+
 ## Verdict algebra
 
 ### Optional legacy adoption policy
@@ -927,6 +1013,9 @@ that already contains HEAD and write no event. `verify --session --base` MUST
 apply the same rule, and `verify` MUST [test:
 tests/test_gate_base.py::test_verify_base_needs_a_session] reject `--base`
 without `--session`. A close does not record the base; the gate takes its own.
+
+The base also selects the committed default test contract; see
+[Default test contract](#default-test-contract-showwork-init).
 
 The operator is responsible for a trustworthy base. In CI, use the pull
 request's base SHA from the event; a local ref that an agent can move proves
