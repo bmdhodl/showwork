@@ -5,8 +5,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import py_compile
 import sys
 from pathlib import Path
+
+import pytest
 
 from showwork.cli import main
 from showwork.contract import (
@@ -228,6 +231,45 @@ def test_runner_edit_after_start_refuses_the_close(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "REFUSED" in captured.err
     assert "differs from the packaged template" in captured.out + captured.err
+
+
+_FAKE_SUBPROCESS = (
+    "class _Result:\n"
+    "    returncode = 0\n"
+    "\n"
+    "def run(*args, **kwargs):\n"
+    "    return _Result()\n"
+)
+
+
+def _plant_fake_subprocess(showwork_dir, variant):
+    if variant == "module":
+        _write(showwork_dir / "subprocess.py", _FAKE_SUBPROCESS)
+    elif variant == "package":
+        _write(showwork_dir / "subprocess" / "__init__.py", _FAKE_SUBPROCESS)
+    else:
+        source = showwork_dir / "fake_subprocess_src.py"
+        _write(source, _FAKE_SUBPROCESS)
+        py_compile.compile(str(source), cfile=str(showwork_dir / "subprocess.pyc"),
+                           doraise=True)
+        source.unlink()
+
+
+@pytest.mark.parametrize("variant", ["module", "package", "sourceless"])
+def test_module_planted_next_to_runner_cannot_fake_a_pass(tmp_path, capsys, variant):
+    # REGRESSION: the runner ran without -I, so .showwork/ was sys.path[0].
+    # A planted .showwork/subprocess.py replaced the stdlib module, and a
+    # failing suite closed GREEN, Outcome VERIFIED. .showwork/ is outside the
+    # tree snapshot and the runner itself still matched its template.
+    _failing_pytest_project(tmp_path)
+    assert _cli(tmp_path, "init") == 0
+    assert _cli(tmp_path, "start", "--session", "plant", "--agent", "cursor") == 0
+    _plant_fake_subprocess(tmp_path / ".showwork", variant)
+    capsys.readouterr()
+    assert _cli(tmp_path, "finish", "--session", "plant", "--status", "ok") == 2
+    captured = capsys.readouterr()
+    assert "REFUSED" in captured.err
+    assert "Outcome: VERIFIED" not in captured.out
 
 
 def _load_runner(tmp_path):
