@@ -52,6 +52,16 @@ def test_nightly_package_matrix_never_publishes():
     assert "gh-action-pypi-publish" not in workflow
 
 
+def test_nightly_audit_pins_legacy_history_and_retains_its_findings():
+    workflow = read_repo_file(".github", "workflows", "nightly.yml")
+    audit = workflow.split("  ledger-audit:", 1)[1].split("  package:", 1)[0]
+    assert "fetch-depth: 0" in audit
+    assert re.search(r"python -m showwork audit --json --legacy-integrity-baseline [0-9a-f]{40} > ledger-audit.json", audit)
+    assert "path: ledger-audit.json" in audit
+    assert "if: always()" in audit
+    assert "continue-on-error" not in audit and "|| true" not in audit
+
+
 def test_clean_room_tamper_uses_per_session_event_file():
     workflow = read_repo_file(".github", "workflows", "clean-room-action.yml")
     assert ".showwork/sessions/${SESSION}.jsonl" in workflow
@@ -130,6 +140,27 @@ def test_ci_and_publishing_use_github_hosted_runners():
     assert 'node-version: "24"' in workflow
     for name in ("ci.yml", "publish.yml", "clean-room-action.yml"):
         assert "self-hosted" not in read_repo_file(".github", "workflows", name)
+
+
+def workflow_jobs(workflow: str) -> dict[str, str]:
+    body = workflow.split("\njobs:\n", 1)[1]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", body)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def test_browser_jobs_run_on_an_image_playwright_supports():
+    # REGRESSION: on 2026-12-15 ubuntu-latest gave Ubuntu 26.04, and
+    # `playwright install --with-deps chromium` failed there in the test and
+    # receipts jobs, so every pull request was blocked.
+    browser_jobs = []
+    for name in ("ci.yml", "nightly.yml"):
+        jobs = workflow_jobs(read_repo_file(".github", "workflows", name))
+        for job, block in jobs.items():
+            if "playwright install" in block:
+                browser_jobs.append(job)
+                assert "runs-on: ubuntu-24.04" in block, f"{name}:{job}"
+                assert "runs-on: ubuntu-latest" not in block, f"{name}:{job}"
+    assert sorted(browser_jobs) == ["historical-replay", "receipts", "test"]
 
 
 def test_action_defaults_to_enforcement():
