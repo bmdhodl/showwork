@@ -15,8 +15,10 @@ All notable changes to showwork are recorded here.
   `tests_weakened`. Adding tests passes. In a locked or `tests_intact`
   session, if a test file covered by a declared check is rewritten in the
   same session as the code, finish refuses and names the test file and the
-  check. That rewrite is judged against pinned commits, never the current
-  `HEAD`, so a commit before finish does not hide it. Other sessions can
+  check. That rewrite is judged against the session-start copy of the test
+  file, read from the first `tests_intact` base, lock commit or `HEAD` that
+  holds it. A commit before `lock` or `finish` does not hide a rewrite, and a
+  new test in a file newer than the base passes. Other sessions can
   update an assertion with the code. Finish events of a locked session carry
   `lock_check`. Both readers accept the new event and check type, and the
   badge reruns the lock's file comparison. Counts are not meaning: a weaker

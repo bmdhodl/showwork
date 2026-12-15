@@ -12,13 +12,17 @@ The same-session rule is opt-in. When a session is locked or declares a
 `tests_intact` requirement, and a test file covered by a declared check is
 rewritten in the same session as non-test code, `covered_edit_results`
 refuses and names the test file and the check. The rewrite is judged against
-pinned commits only: each `tests_intact` base and the commit the lock
-recorded. Adding tests without rewriting existing assertions still passes.
+the session-start copy of the file: the first of each `tests_intact` base, the
+commit the lock recorded, then `HEAD`, whose copy equals the start snapshot.
+A commit made during the session never matches it, so it cannot hide a
+rewrite. When no commit matches, the file counts as rewritten. Adding tests
+without rewriting existing assertions still passes.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import subprocess
 from collections import Counter
@@ -287,7 +291,34 @@ def covering_requirement(requirements: list[dict], rel: str) -> dict | None:
     return command or intact
 
 
-def _source_at_bases(root: Path, rel: str, bases: list[str]) -> str | None:
+def _is_start_copy(data: bytes, start_digest: str) -> bool:
+    """True when a Git blob is the session-start copy of the file.
+
+    The snapshot hashes working-tree bytes, so accept an LF/CRLF checkout
+    conversion of UTF-8 text, as the snapshot comparison does.
+    """
+    if hashlib.sha256(data).hexdigest() == start_digest:
+        return True
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    lf = data.replace(b"\r\n", b"\n")
+    return any(hashlib.sha256(candidate).hexdigest() == start_digest
+               for candidate in (lf, lf.replace(b"\n", b"\r\n")))
+
+
+def _source_at_start(root: Path, rel: str, bases: list[str],
+                     start_digest: str) -> str | None:
+    """The file as it was at session start, read from the first matching base.
+
+    A base whose copy differs from the start snapshot is skipped. It is either
+    older than the file's last commit before the session (an honest new test
+    would read as a rewrite) or a commit made during the session (a rewrite
+    would read as the base).
+    """
     seen: set[str] = set()
     for base in bases:
         if not base or base in seen:
@@ -297,6 +328,8 @@ def _source_at_bases(root: Path, rel: str, bases: list[str]) -> str | None:
             data = _git(root, ["cat-file", "-p", f"{base}:{rel}"])
         except ValueError:
             continue
+        if not _is_start_copy(data, start_digest):
+            continue
         try:
             return data.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -305,10 +338,11 @@ def _source_at_bases(root: Path, rel: str, bases: list[str]) -> str | None:
 
 
 def _bases_for_session(requirements: list[dict], lock: dict | None) -> list[str]:
-    """Pinned commits only: each tests_intact base, then the lock's commit.
+    """Each tests_intact base, then the lock's commit, then HEAD.
 
-    The current HEAD is never a base. A commit made before finish would make
-    the rewritten test its own base and hide the rewrite.
+    `_source_at_start` uses a base only when its copy of the file equals the
+    session-start snapshot, so a commit made before finish (or before lock)
+    cannot make the rewritten test its own base.
     """
     bases = []
     for row in requirements:
@@ -318,6 +352,7 @@ def _bases_for_session(requirements: list[dict], lock: dict | None) -> list[str]
     commit = lock.get("git_commit") if isinstance(lock, dict) else None
     if isinstance(commit, str) and BASE_RE.fullmatch(commit):
         bases.append(commit)
+    bases.append("HEAD")
     return bases
 
 
@@ -362,7 +397,7 @@ def covered_edit_results(root: Path, requirements: list[dict],
         source, problem = _current(root, rel)
         if problem or source is None:
             continue
-        old_src = _source_at_bases(root, rel, bases)
+        old_src = _source_at_start(root, rel, bases, before[rel])
         try:
             rewritten = True if old_src is None else existing_tests_rewritten(old_src, source)
         except (SyntaxError, ValueError):

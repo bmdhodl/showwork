@@ -12,9 +12,11 @@
 - [x] `showwork lock` freezes declared requirements and their files
 - [x] `tests_intact` refuses deleted tests, new skip/xfail, and assertion drops
 - [x] Same-session rewrite of a covered test plus code change is REFUSED in a
-  locked or `tests_intact` session, judged against pinned commits only
+  locked or `tests_intact` session, judged against the session-start copy
+  of the test file
 - [x] Honest session that adds tests still PASSes
-- [ ] Owner review of the fresh PR that supersedes #182 (no merge/publish)
+- [x] Reviewed under the owner's 2026-12-15 delegation to review and decide
+  open PRs: two review passes, then the session-start base fix (no publish)
 
 ## v0.6.6 release — 2026-10-05  [status: released]
 

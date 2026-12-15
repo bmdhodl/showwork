@@ -323,9 +323,17 @@ tests/test_check_lock.py::test_rewritten_test_after_removing_behavior_is_refused
 fail, name the test file and the check, and refuse a clean close with
 `tests_weakened`. The rewrite MUST [test:
 tests/test_check_lock.py::test_commit_before_finish_does_not_hide_a_rewrite]
-be judged against pinned commits only: each `tests_intact` base and the
-lock's `git_commit`, never the current `HEAD`. A session with neither is
-outside this rule, and an assertion updated together with the code there
+be judged against the session-start copy of the test file: the first of each
+`tests_intact` base, the lock's `git_commit`, then the current `HEAD`, whose
+copy equals the session-start snapshot (an LF/CRLF conversion aside). A commit
+made during the session, before `lock` or before `finish`, MUST [test:
+tests/test_check_lock.py::test_commit_before_lock_does_not_hide_a_rewrite]
+not serve as that copy. When no candidate matches, the file counts as
+rewritten. A new test in a file committed after the `tests_intact` base MUST
+[test: tests/test_check_lock.py::test_new_test_in_a_file_newer_than_the_intact_base_passes]
+not count as a rewrite. A session that neither locks nor declares
+`tests_intact` is outside this rule, and an assertion updated together with
+the code there
 closes on its declared checks [test:
 tests/test_check_lock.py::test_unlocked_session_may_update_an_assertion_with_the_code].
 Conftest hooks, fixtures and runner configuration are not test files; lock

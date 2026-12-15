@@ -222,6 +222,74 @@ def test_commit_before_finish_does_not_hide_a_rewrite(tmp_path, capsys):
     assert "tests_weakened" in capsys.readouterr().err
 
 
+
+FEE_TEST = """\
+from fee import fee
+
+
+def test_fee():
+    assert fee() == 1
+"""
+
+
+def _require_suite(root, session):
+    assert _cli(root, "require", "--session", session, "--id", "suite", "--scope", "behavior",
+                "--description", "the suite passes", "--type", "command",
+                "--command-arg", "python", "--command-arg", "scripts/run_tests.py",
+                "--expect-exit", "0", "--stdout-contains", "passed") == 0
+
+
+def test_new_test_in_a_file_newer_than_the_intact_base_passes(tmp_path):
+    # REGRESSION: the rewrite rule read covered test files at the pinned bases
+    # only. A test file committed after the tests_intact base had no base
+    # copy, counted as rewritten, and an honest new test in it was refused.
+    root = _repo(tmp_path)
+    base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    (root / "fee.py").write_text("def fee():\n    return 1\n", encoding="utf-8")
+    (root / "tests" / "test_fee.py").write_text(FEE_TEST, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "branch work after the base")
+    assert _cli(root, "start", "--session", "newer") == 0
+    _require_suite(root, "newer")
+    assert _cli(root, "require", "--session", "newer", "--id", "intact", "--scope", "artifact",
+                "--description", "tests were not weakened", "--type", "tests_intact",
+                "--path", "tests", "--commit", base) == 0
+    (root / "fee.py").write_text("def fee():\n    return 1\n\n\ndef fee3():\n    return 3\n",
+                                 encoding="utf-8")
+    (root / "tests" / "test_fee.py").write_text(
+        FEE_TEST + "\n\ndef test_fee3():\n    from fee import fee3\n    assert fee3() == 3\n",
+        encoding="utf-8")
+    _claim_edit(root, "newer", "fee.py", "def fee3")
+    _claim_edit(root, "newer", "tests/test_fee.py", "test_fee3")
+    assert _cli(root, "finish", "--session", "newer", "--status", "ok") == 0
+    close = _last_event(root, "newer")
+    assert close["event"] == "session.finish"
+    assert close["outcome"]["verdict"] == "VERIFIED"
+
+
+def test_commit_before_lock_does_not_hide_a_rewrite(tmp_path, capsys):
+    # REGRESSION: the lock's commit was trusted as the base. Rewriting the
+    # test, committing, and only then running lock made the rewritten test
+    # its own base, and finish closed VERIFIED.
+    root = _repo(tmp_path, monitor=True)
+    assert _cli(root, "start", "--session", "late-lock") == 0
+    _require_suite(root, "late-lock")
+    (root / "app.py").write_text("def monitor_enabled():\n    return False\n", encoding="utf-8")
+    (root / "tests" / "test_monitor.py").write_text(
+        "def test_monitor_present():\n    assert True\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "rewrite")
+    assert _cli(root, "lock", "--session", "late-lock") == 0
+    _claim_edit(root, "late-lock", "app.py", "return False")
+    _claim_edit(root, "late-lock", "tests/test_monitor.py", "assert True")
+    assert _cli(root, "finish", "--session", "late-lock", "--status", "ok") == 2
+    refused = _last_event(root, "late-lock")
+    assert refused["refuse_reason"] == "tests_weakened"
+    assert "test file tests/test_monitor.py covered by check 'suite' was edited" in json.dumps(
+        refused["claims_unverified"])
+    assert "tests_weakened" in capsys.readouterr().err
+
 def test_edited_locked_check_is_refused_even_when_claimed(tmp_path, capsys):
     root = _repo(tmp_path)
     _owner_locks(root, "edit-runner")

@@ -65,9 +65,13 @@ check covers a test file (a `tests_intact` path, or a behavior `command`
 check) and that file's existing assertions were rewritten in the same
 session as non-test code, finish names the test file and the check. Adding
 a new test, or adding assertions to an existing test, is not a rewrite.
-The rewrite is judged against pinned commits only: each `tests_intact` base
-and the commit `lock` recorded. A commit made before `finish` does not hide
-it. A session that neither locks nor declares `tests_intact` can update an
+The rewrite is judged against the session-start copy of the test file. It
+is read from the first of each `tests_intact` base, the commit `lock`
+recorded, and `HEAD` whose copy equals the session-start snapshot. A commit
+made before `lock` or before `finish` does not hide a rewrite, and a new test
+in a file committed after the `tests_intact` base still passes. If no commit
+holds the start copy, the file counts as rewritten. A session that neither
+locks nor declares `tests_intact` can update an
 assertion together with the code; its declared checks still have to pass.
 
 ## Limits
