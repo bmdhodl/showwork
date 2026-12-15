@@ -11,7 +11,10 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .checks import CHECKERS, evaluate_records
-from .ledger import claims_for_session, load_all_claims, load_all_events, load_supersessions
+from .ledger import (
+    _snapshot_claim_files, claims_for_session, load_all_claims,
+    load_all_events, load_supersessions,
+)
 
 
 def _parse_since(since: str | None) -> datetime | None:
@@ -210,7 +213,7 @@ def usage_report(root: Path, *, since: str | None = None,
 
 
 def session_status(root: Path, session: str | None = None) -> dict:
-    """Show current checks and history; only an explicit session reruns commands."""
+    """Show local checks and history; explicit sessions also rerun commands and HTTP."""
     events = load_all_events(root)
     by_session: dict[str, list[dict]] = {}
     for e in events:
@@ -218,8 +221,12 @@ def session_status(root: Path, session: str | None = None) -> dict:
         by_session.setdefault(name, []).append(e)
 
     names = [session] if session else sorted(by_session)
-    supersessions = load_supersessions(root)
-    allowed = None if session else frozenset(CHECKERS) - {"command"}
+    # Keep this snapshot local: a later status call must see newly appended rows.
+    claim_files = None if session else _snapshot_claim_files(root)
+    supersessions = load_supersessions(root) if claim_files is None else [
+        rec for _, _, _, records in claim_files for rec in records if "supersedes" in rec
+    ]
+    allowed = None if session else frozenset(CHECKERS) - {"command", "http_probe"}
     rows = []
     for name in names:
         evs = by_session.get(name, [])
@@ -236,7 +243,7 @@ def session_status(root: Path, session: str | None = None) -> dict:
                 open_ = True
             elif e.get("event") == "session.finish":
                 open_ = False
-        state = evaluate_records(claims_for_session(root, name), root,
+        state = evaluate_records(claims_for_session(root, name, claim_files=claim_files), root,
                                  label=f"session {name}", supersessions=supersessions,
                                  allowed_check_types=allowed)
         rows.append({
@@ -252,6 +259,10 @@ def session_status(root: Path, session: str | None = None) -> dict:
             "live_total": state["total"],
             "command_checks_not_run": sum(
                 r.get("type") == "command" and r.get("policy_disabled", False)
+                for r in state["results"]
+            ),
+            "http_checks_not_run": sum(
+                r.get("type") == "http_probe" and r.get("policy_disabled", False)
                 for r in state["results"]
             ),
             "gaps": state["gaps"],
@@ -309,6 +320,11 @@ def render_status(status: dict) -> str:
             lines.append(
                 f"    command_checks=NOT_RUN ({row['command_checks_not_run']}); "
                 "use status --session <id> to rerun that session's commands"
+            )
+        if row.get("http_checks_not_run"):
+            lines.append(
+                f"    http_checks=NOT_RUN ({row['http_checks_not_run']}); "
+                "use status --session <id> to rerun that session's HTTP probes"
             )
         if row["gaps"]:
             for g in row["gaps"][:5]:
