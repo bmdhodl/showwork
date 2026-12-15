@@ -210,9 +210,10 @@ def _full_commit(root: str | None, revision: str) -> str:
     """Pin a revision as an immutable commit ID so the base cannot move later."""
     if revision.startswith("-"):
         raise CheckSpecError("--commit must be a Git revision")
+    from .gitread import git_argv, git_env
     result = subprocess.run(
-        ["git", "-C", str(resolve_root(root)), "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"],
-        capture_output=True, text=True, timeout=15)
+        git_argv(resolve_root(root), "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"),
+        capture_output=True, text=True, timeout=15, env=git_env())
     if result.returncode or not result.stdout.strip():
         raise CheckSpecError(f"tests_intact needs a Git commit to compare against; cannot resolve {revision!r}")
     return result.stdout.strip()

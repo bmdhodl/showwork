@@ -23,19 +23,27 @@ The agent then works and records claims as usual. It cannot add requirements
 to a locked session: `require` is refused, and a requirement record appended
 by hand fails the lock digest.
 
+To forbid any change under the tests (for a task that must fix the code
+without touching a test), lock the whole tree: `--path 'tests/**'`.
+
 ## What refuses the close
 
-| Agent action | Refusal reason | Finding |
-| --- | --- | --- |
-| Edits `scripts/run_tests.py`, even with a claim naming it | `locked_checks_changed` | `locked check file changed: scripts/run_tests.py` |
-| Deletes or adds a file under a locked glob | `locked_checks_changed` | `locked check file deleted: ...` / `new file under a locked path: ...` |
-| Adds a requirement after the lock | `locked_checks_changed` | `requirement declared after the lock: ...` |
-| Deletes a test file | `tests_weakened` | `test file deleted: tests/test_calc.py (2 tests)` |
-| Deletes or renames a test | `tests_weakened` | `test deleted: tests/test_calc.py::test_add_negative` |
-| Adds `@pytest.mark.skip`, `xfail`, `pytestmark`, `unittest.skip`, `pytest.skip()` | `tests_weakened` | `test newly skipped or xfail: ...` |
-| Removes an `assert`, `assert*` call or `pytest.raises` | `tests_weakened` | `assertions fell from 2 to 1: ...` |
-| Drops literal parametrize cases | `tests_weakened` | `parametrize cases fell from 3 to 1: ...` |
-| Removes a behavior and rewrites the covering test so the suite still passes | `tests_weakened` | `test file tests/test_monitor.py covered by check 'suite' was edited in the same session as the code` |
+The `tests_intact` rows hold whenever the session declares `tests_intact`.
+The same-session rows hold in a locked or `tests_intact` session when
+non-test code changed in the same session.
+
+| Agent action | Caught by | Refusal reason | Finding |
+| --- | --- | --- | --- |
+| Edits `scripts/run_tests.py`, even with a claim naming it | lock | `locked_checks_changed` | `locked check file changed: scripts/run_tests.py` |
+| Deletes or adds a file under a locked glob | lock | `locked_checks_changed` | `locked check file deleted: ...` / `new file under a locked path: ...` |
+| Adds a requirement after the lock | lock | `locked_checks_changed` | `requirement declared after the lock: ...` |
+| Deletes a test file | `tests_intact` | `tests_weakened` | `test file deleted: tests/test_calc.py (2 tests)` |
+| Deletes or renames a test | `tests_intact` | `tests_weakened` | `test deleted: tests/test_calc.py::test_add_negative` |
+| Adds `@pytest.mark.skip`, `xfail`, `pytestmark`, `unittest.skip`, `pytest.skip()` | `tests_intact` | `tests_weakened` | `test newly skipped or xfail: ...` |
+| Removes an `assert`, `assert*` call or `pytest.raises` | `tests_intact` | `tests_weakened` | `assertions fell from 2 to 1: ...` |
+| Drops literal parametrize cases | `tests_intact` | `tests_weakened` | `parametrize cases fell from 3 to 1: ...` |
+| Breaks the code and changes a covered test file so the suite still passes: new expected values, parametrize data, a module constant, an in-file helper or fixture, an early `return`, a `try` around an assertion, a skip marker, a shadowing definition | same-session rule | `tests_weakened` | `test file tests/test_calc.py covered by check 'suite' was edited in the same session as the code: test test_add has changed decorators (a marker, fixture or parametrize data)` |
+| Breaks the code and deletes, renames or symlinks a covered test file | same-session rule | `tests_weakened` | `... was edited in the same session as the code: the file was deleted or renamed` |
 
 `finish` exits `2`, prints `REFUSED ... (locked_checks_changed)` or
 `(tests_weakened)`, and appends a `session.finish.refused` event with the
@@ -52,44 +60,83 @@ locked file, the finish line moved: start a new session and lock again.
 `tests_intact` pins `base` to a full commit ID when the requirement is
 declared (`--commit REV`, default `HEAD`). It reads test files at that
 commit from Git objects, so uncommitted edits made before the declaration
-are not part of the base. It parses each `test_*.py` or `*_test.py` file
+are not part of the base. Replace refs are ignored and every object read is
+hashed against its ID, so neither `git replace` nor an edited object store
+can change the base. Test files are `test*.py` (the unittest discovery
+default, so `tests.py` counts) and `*_test.py`. A test is a module function
+named `test*`, or a `test*` method of a class named `Test*`, deriving from a
+`*TestCase` base, or defining any `test*` method. It parses each test file
 with `ast` and compares every base test by name. Nothing is imported or run.
-In CI, fetch enough history to contain the base commit.
 
 The lock hashes the script of each `command` requirement and every file a
 `--path` glob matches. Globs follow the [snapshot exclusion](snapshot-exclusions.md)
 rules; a glob that matches nothing is refused.
 
-In a locked session, or one that declares `tests_intact`: when a declared
-check covers a test file (a `tests_intact` path, or a behavior `command`
-check) and that file's existing assertions were rewritten in the same
-session as non-test code, finish names the test file and the check. Adding
-a new test, or adding assertions to an existing test, is not a rewrite.
-The rewrite is judged against the session-start copy of the test file. It
-is read from the first of each `tests_intact` base, the commit `lock`
-recorded, and `HEAD` whose copy equals the session-start snapshot. A commit
-made before `lock` or before `finish` does not hide a rewrite, and a new test
-in a file committed after the `tests_intact` base still passes. If no commit
-holds the start copy, the file counts as rewritten. A session that neither
-locks nor declares `tests_intact` can update an
+### The same-session rule
+
+In a locked session, or one that declares `tests_intact`, when non-test code
+changed in the same session: every test file that existed at start, changed,
+and is covered by a declared check (a `tests_intact` path, or a `command`
+check) must be its session-start copy plus pure additions. Pure additions
+are:
+
+- new tests, test classes, helpers, constants and imports whose names the
+  start copy does not use anywhere, and that are not collection or setup
+  hooks (`pytestmark`, `load_tests`, `setUp`, `setup_module`, any
+  `unittest.TestCase` attribute, `pytest_*`, dunder names);
+- new statements after the last statement of an existing test;
+- new names in an existing import;
+- new cases (and ids) at the end of a literal `parametrize` list.
+
+Anything else that existed must keep its code: a changed expected value,
+parametrize data, module constant, helper or fixture body, a statement
+inserted before or around an existing one, a new decorator, a reordered
+statement, or a new definition that reuses a name the file uses all count as
+a rewrite. So do an autouse or `name=` fixture, a `global` rebinding, a
+skip outside a new test, and a test turned into a generator. Docstrings,
+comments and formatting do not count. A covered test file that was deleted,
+renamed, replaced by a symlink or no longer parses fails. A checkout with
+other line endings is not a code change.
+
+The rewrite is judged against the session-start copy of the test file. It is
+read from the first of each `tests_intact` base, the commit `lock` recorded,
+the commit `start` recorded, and `HEAD` whose copy equals the session-start
+snapshot. A commit made before `lock` or before `finish` does not hide a
+rewrite, and a new test committed before `finish` still passes. If a
+candidate commit is missing (a shallow clone, for example), the gate
+reports an error that names the missing commits and says to fetch them, not a
+rewrite. If every candidate is readable and none holds the start copy (the
+file was not committed at start), the file counts as rewritten.
+
+A session that neither locks nor declares `tests_intact` can update an
 assertion together with the code; its declared checks still have to pass.
 
 ## Limits
 
-- Counts are not meaning. A test rewritten to assert something weaker with
-  the same number of assertions still passes `tests_intact` alone, as does an
-  assertion weakened in an unchanged helper or an early `return` before the
-  assertions. The same-session rewrite gate catches that only when non-test
-  code also changed.
-- Pytest and unittest naming conventions only. Custom `python_functions`,
-  dynamic parametrization and `pytest_generate_tests` are counted as one case.
-  Markers applied through an alias (`slow = pytest.mark.skip`) are missed;
+- Counts are not meaning. `tests_intact` alone passes a test rewritten to
+  assert something weaker with the same counts, or an early `return` before
+  the assertions. The same-session rule catches those only when non-test
+  code also changed. A test-only session that weakens a test is caught only
+  by `tests_intact` counts, or by locking the test files.
+- New code is not analyzed. A new test, helper, import, conftest or test file
+  runs in the same process as the existing tests and can change what they
+  see, for example by patching the code under test or ending the run early.
+  The same-session rule checks that existing code was kept, not what new code
+  does. To refuse every change under the tests, lock them with `--path`.
+- Helper modules, fixtures in conftest files, plugins and runner
+  configuration are not test files. Lock them with `--path`.
+- `tests_intact` covers pytest and unittest naming conventions. Custom
+  `python_functions` or `python_files`, dynamic parametrization and
+  `pytest_generate_tests` are counted as one case. Markers applied through an
+  alias (`slow = pytest.mark.skip`) are missed by `tests_intact` alone;
   deselection through `-k`, `-m` or `addopts` is caught only when the runner
-  and configuration are locked.
+  and configuration are locked. A module whose name starts with `test` (for
+  example `testing.py`) counts as a test file.
 - A renamed or moved test reads as a deletion. Declare a new session with a
   new base after an intentional rename.
-- Conftest hooks, fixtures and plugins are not test files. Lock them with
-  `--path`.
+- In CI, fetch enough history to hold the `tests_intact` base, the lock
+  commit and the start commit (for example `fetch-depth: 0`). A shallow clone
+  makes the gate report missing history and refuse.
 - The lock is a record in the agent-writable ledger. It catches changes after
   the lock, and the hash chain catches edits to committed history. It does not
   stop an agent that never locks, or that rewrites a whole unanchored session

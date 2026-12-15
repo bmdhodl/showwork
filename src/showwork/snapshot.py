@@ -410,8 +410,9 @@ def _same_content(current: bytes, base: bytes) -> bool:
 
 def _git(root: Path, *args: str) -> bytes:
     # Snapshot paths are file names, never pathspec globs.
-    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(root), *args],
-                            capture_output=True, timeout=15)
+    from .gitread import git_argv, git_env
+    result = subprocess.run(git_argv(root, *args, literal_pathspecs=True),
+                            capture_output=True, timeout=15, env=git_env())
     if result.returncode:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise ValueError(f"cannot compare with the base revision: git {args[0]} failed: {detail}")

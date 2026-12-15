@@ -13,6 +13,8 @@ import re
 import subprocess
 import tempfile
 
+from .gitread import git_argv, git_env
+
 
 def inspect_legacy_baseline(root: Path, session: str | None, commit: str) -> dict:
     from .audit import audit_file
@@ -21,8 +23,9 @@ def inspect_legacy_baseline(root: Path, session: str | None, commit: str) -> dic
     result = {"commit": commit, "frozen_files": 0, "acknowledged": [], "errors": []}
 
     def git(*args):
-        return subprocess.run(["git", "-C", str(root), *args],
-                              capture_output=True, timeout=15)
+        # The baseline is a pinned commit; replace refs must not change what it holds.
+        return subprocess.run(git_argv(root, *args), capture_output=True, timeout=15,
+                              env=git_env())
 
     def refuse(message):
         result["errors"].append(message)

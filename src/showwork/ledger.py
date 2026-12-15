@@ -984,14 +984,21 @@ def start_session(root: Path, session: str, agent: str | None = None,
     if previous and isinstance(previous.get("tree_snapshot"), dict):
         # Reopening a slug must not erase its original damage baseline.
         tree_snapshot = previous["tree_snapshot"]
+        git_commit = previous.get("git_commit")
     else:
         tree_snapshot = write_tree_snapshot(root, snap_path, ignore=requested)
+        # The commit HEAD named when the baseline was taken. It is one place
+        # the same-session rule looks for a test file's session-start copy.
+        from .gitread import head_commit
+        git_commit = head_commit(root)
     semantics = {"required_semantics": [IGNORE_SEMANTIC]} if scope or requested else {}
+    commit = {"git_commit": git_commit} if isinstance(git_commit, str) and git_commit else {}
     from . import __version__
     return record_event(
         root, "session.start", session, agent=agent, note=note,
         host_session=host_session, tree_snapshot=tree_snapshot,
         verifier_version=__version__,
+        **commit,
         **semantics,
     )
 

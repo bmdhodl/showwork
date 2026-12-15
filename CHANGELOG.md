@@ -3,6 +3,27 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- The same-session rule of `showwork lock` and `tests_intact` now checks what
+  a covered test file holds, not only its `assert` statements (#198
+  follow-up). In a locked or `tests_intact` session that also changed
+  non-test code, a covered test file must keep all of its session-start code.
+  New tests, statements after an existing test's last statement, new import
+  names and new parametrize cases may be added; changed data, constants,
+  helpers, fixtures, decorators or test bodies, new hooks and shadowing
+  definitions are refused with `tests_weakened`. A deleted, renamed,
+  symlinked or unparsable covered test file now fails instead of being
+  skipped. `tests_intact` and the rule read Git objects with replace refs off
+  and check each object against its ID. `session.start` records
+  `git_commit`, so a new test committed before `finish` in an unlocked
+  `tests_intact` session passes. A gate in a shallow clone that lacks the
+  start or lock commit reports the missing history instead of a rewrite, and
+  a checkout with other line endings no longer counts as a code change. Test
+  files now include `test*.py` (so `tests.py`), and a class that defines
+  `test*` methods counts as a test class. The gate's other reads of a
+  trusted revision (`--base`, `--require-tracked`, changed sessions and the
+  legacy baseline) also ignore replace refs. SPEC.md and
+  `docs/locked-checks.md` state the rule and its limits, including that new
+  code is not analyzed.
 - New `showwork lock` and `tests_intact` check type refuse a clean close when
   the agent moved its own finish line (#179). `lock` records a `session.lock`
   event with the requirements digest and the SHA-256 of each command script
