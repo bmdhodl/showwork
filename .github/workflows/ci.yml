@@ -17,7 +17,9 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest gives Ubuntu 26.04 since 2026-12-15, and Playwright
+    # 1.54 cannot install Chromium there. Unpin after a Playwright upgrade.
+    runs-on: ubuntu-24.04
     # Cover the 600-second genesis command, 1800-second verification command,
     # and five minutes for dependency/browser setup and receipt UI checks.
     timeout-minutes: 45
@@ -80,7 +82,9 @@ jobs:
 
   receipts:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest gives Ubuntu 26.04 since 2026-12-15, and Playwright
+    # 1.54 cannot install Chromium there. Unpin after a Playwright upgrade.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out repository
