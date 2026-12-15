@@ -3,6 +3,12 @@
 ``showwork init`` uses this so a new repository can close through ``finish``
 without a handwritten ``require`` / ``claim``. A vacuous contract is worse
 than none: if nothing is detected, nothing is written.
+
+``contract.json`` only seeds new sessions. ``start`` copies its command into
+the hash-chained ``tests`` requirement, and the runner runs the command it is
+given. An edit to ``contract.json`` after ``start`` therefore cannot change
+what ``finish`` runs. The runner must equal the packaged template, so an edit
+to it refuses the close instead of faking a pass.
 """
 
 from __future__ import annotations
@@ -18,6 +24,10 @@ RUNNER_REL = ".showwork/run_default_check.py"
 CONTRACT_VERSION = 1
 DEFAULT_REQUIREMENT_ID = "tests"
 DEFAULT_DESCRIPTION = "the project test command must pass"
+RUNNER_CHANGED = (
+    f"{RUNNER_REL} differs from the packaged template; "
+    "re-run showwork init --force"
+)
 NO_COMMAND_NOTE = (
     "no obvious test command (looked for pytest, npm test, go test, cargo test); "
     "no default contract written"
@@ -137,8 +147,26 @@ def runner_text() -> str:
     return (_TEMPLATE_DIR / "run_default_check.py").read_text(encoding="utf-8")
 
 
-def default_check() -> dict:
-    return {"type": "command", "argv": ["python", RUNNER_REL], "expect_exit": 0}
+def is_default_runner(root: Path, script: Path) -> bool:
+    """True when ``script`` is this project's generated default runner."""
+    return script.resolve() == (root.resolve() / RUNNER_REL).resolve()
+
+
+def runner_matches_template(script: Path) -> bool:
+    """Compare as text, so a CRLF checkout of the runner still matches."""
+    try:
+        return script.read_text(encoding="utf-8") == runner_text()
+    except (OSError, UnicodeError):
+        return False
+
+
+def default_check(test_command: list[str]) -> dict:
+    """The runner gets the command as arguments; the ledger pins them."""
+    return {
+        "type": "command",
+        "argv": ["python", RUNNER_REL, *test_command],
+        "expect_exit": 0,
+    }
 
 
 def load_contract(root: Path) -> dict | None:
@@ -170,7 +198,8 @@ def write_default_contract(root: Path, *, force: bool = False, preview: bool = F
         _write_generated(root, RUNNER_REL, runner_text(), force, preview),
         (
             f"default contract: {shlex.join(detected.argv)} must pass at finish "
-            f"(requirement id: {DEFAULT_REQUIREMENT_ID}). Edit {CONTRACT_REL} to change it."
+            f"(requirement id: {DEFAULT_REQUIREMENT_ID}). Edit {CONTRACT_REL} to change it "
+            "for sessions you start later."
         ),
     ]
     return notes
@@ -221,7 +250,7 @@ def apply_default_contract(root: Path, session: str) -> dict | None:
         return None
     return record_requirement(
         root, session, DEFAULT_REQUIREMENT_ID, DEFAULT_DESCRIPTION,
-        "behavior", default_check(),
+        "behavior", default_check(contract["test_command"]),
     )
 
 

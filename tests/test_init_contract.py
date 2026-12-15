@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import sys
+from pathlib import Path
 
 from showwork.cli import main
 from showwork.contract import (
@@ -183,8 +187,73 @@ def test_init_then_failing_test_refuses_and_passing_test_verifies(tmp_path, caps
     ]
     requirement = next(row for row in events if row.get("event") == "session.requirement")
     assert requirement["requirement_id"] == DEFAULT_REQUIREMENT_ID
-    assert requirement["check"]["argv"] == ["python", RUNNER_REL]
+    assert requirement["check"]["argv"] == [
+        "python", RUNNER_REL, "python", "-m", "pytest", "tests"]
     # New implementation file: not an undeclared edit of a start-snapshot path.
     _write(tmp_path / "add.py", "def add(a, b):\n    return a + b\n")
     assert _cli(tmp_path, "finish", "--session", "demo", "--status", "ok") == 0
     assert "Outcome: VERIFIED" in capsys.readouterr().out
+
+
+def _failing_pytest_project(tmp_path):
+    _write(tmp_path / "pytest.ini", "[pytest]\n")
+    _write(tmp_path / "tests" / "test_add.py",
+           "def test_add():\n    assert 1 + 1 == 3\n")
+
+
+def test_contract_edit_after_start_cannot_fake_a_pass(tmp_path, capsys):
+    # REGRESSION: the runner read contract.json at finish. .showwork/ is not
+    # in the tree snapshot, so a silent edit of test_command turned a failing
+    # suite into Outcome VERIFIED.
+    _failing_pytest_project(tmp_path)
+    assert _cli(tmp_path, "init") == 0
+    assert _cli(tmp_path, "start", "--session", "edit", "--agent", "cursor") == 0
+    contract = json.loads((tmp_path / CONTRACT_REL).read_text(encoding="utf-8"))
+    contract["test_command"] = ["python", "-c", "pass"]
+    (tmp_path / CONTRACT_REL).write_text(json.dumps(contract), encoding="utf-8")
+    capsys.readouterr()
+    assert _cli(tmp_path, "finish", "--session", "edit", "--status", "ok") == 2
+    assert "REFUSED" in capsys.readouterr().err
+
+
+def test_runner_edit_after_start_refuses_the_close(tmp_path, capsys):
+    # REGRESSION: the runner is in .showwork/, so an edit to it was not an
+    # undeclared change. A runner that exits 0 must not fake a pass.
+    _failing_pytest_project(tmp_path)
+    assert _cli(tmp_path, "init") == 0
+    assert _cli(tmp_path, "start", "--session", "runner", "--agent", "cursor") == 0
+    (tmp_path / RUNNER_REL).write_text("raise SystemExit(0)\n", encoding="utf-8")
+    capsys.readouterr()
+    assert _cli(tmp_path, "finish", "--session", "runner", "--status", "ok") == 2
+    captured = capsys.readouterr()
+    assert "REFUSED" in captured.err
+    assert "differs from the packaged template" in captured.out + captured.err
+
+
+def _load_runner(tmp_path):
+    _write(tmp_path / "pytest.ini", "[pytest]\n")
+    init_project(tmp_path, cursor=False, claude=False, ci=False)
+    spec = importlib.util.spec_from_file_location(
+        "showwork_default_runner", tmp_path / RUNNER_REL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_runner_finds_a_program_through_path_lookup(tmp_path, monkeypatch):
+    # REGRESSION: on Windows npm is npm.cmd. subprocess.run(["npm", "test"])
+    # raised FileNotFoundError, so every npm project finish exited 127.
+    runner = _load_runner(tmp_path / "project")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if os.name == "nt":
+        (bin_dir / "faketool.cmd").write_text("@exit /b 3\r\n", encoding="utf-8")
+    else:
+        tool = bin_dir / "faketool"
+        tool.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    assert runner.main(["faketool", "test"]) == 3
+    assert runner.main(["no-such-showwork-tool"]) == 127
+    assert runner.resolve(["python", "-V"]) == [sys.executable, "-V"]
+    assert Path(runner.resolve(["faketool"])[0]).parent == bin_dir

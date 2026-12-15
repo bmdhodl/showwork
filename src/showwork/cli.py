@@ -557,11 +557,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             start_session(root, args.session, agent=args.agent, note=args.note,
                           host_session=_host_session(), ignore=args.ignore)
-            apply_default_contract(root, args.session)
         except (ValueError, OSError) as exc:
             print(f"start rejected: {exc}", file=sys.stderr)
             return 2
         print(f"session.start recorded: {args.session}")
+        try:
+            apply_default_contract(root, args.session)
+        except (ValueError, OSError) as exc:
+            # The start event is already on the ledger; say so, not "rejected".
+            print(f"default contract not applied: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if args.cmd == "require":
