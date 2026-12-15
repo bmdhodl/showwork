@@ -17,7 +17,9 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest gives Ubuntu 26.04 since 2026-12-15, and Playwright
+    # 1.54 cannot install Chromium there. Unpin after a Playwright upgrade.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out repository
@@ -78,7 +80,9 @@ jobs:
 
   receipts:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest gives Ubuntu 26.04 since 2026-12-15, and Playwright
+    # 1.54 cannot install Chromium there. Unpin after a Playwright upgrade.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out repository

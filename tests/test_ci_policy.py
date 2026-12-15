@@ -142,6 +142,27 @@ def test_ci_and_publishing_use_github_hosted_runners():
         assert "self-hosted" not in read_repo_file(".github", "workflows", name)
 
 
+def workflow_jobs(workflow: str) -> dict[str, str]:
+    body = workflow.split("\njobs:\n", 1)[1]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", body)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def test_browser_jobs_run_on_an_image_playwright_supports():
+    # REGRESSION: on 2026-12-15 ubuntu-latest gave Ubuntu 26.04, and
+    # `playwright install --with-deps chromium` failed there in the test and
+    # receipts jobs, so every pull request was blocked.
+    browser_jobs = []
+    for name in ("ci.yml", "nightly.yml"):
+        jobs = workflow_jobs(read_repo_file(".github", "workflows", name))
+        for job, block in jobs.items():
+            if "playwright install" in block:
+                browser_jobs.append(job)
+                assert "runs-on: ubuntu-24.04" in block, f"{name}:{job}"
+                assert "runs-on: ubuntu-latest" not in block, f"{name}:{job}"
+    assert sorted(browser_jobs) == ["historical-replay", "receipts", "test"]
+
+
 def test_action_defaults_to_enforcement():
     action = read_repo_file("actions", "verify", "action.yml")
     assert 'args=(--root "$SW_ROOT" gate)' in action
