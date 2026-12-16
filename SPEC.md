@@ -290,19 +290,41 @@ leaves the project root. The reference CLI resolves `--commit` (default
 `HEAD`) to that full ID when the check is recorded [test:
 tests/test_tests_intact.py::test_cli_pins_the_base_as_a_full_commit].
 
-Test files are `test_*.py` and `*_test.py`, read from Git objects at `base`,
-never from the working tree [test:
-tests/test_tests_intact.py::test_base_is_read_from_git_not_the_worktree]. Tests
-are module functions named `test*` and `test*` methods of classes named
-`Test*` or deriving from a `*TestCase` base. Source is parsed with `ast`; no
-test is imported or run. For each base test the check MUST [test:
+Test files are `test*.py`, the default unittest discovery pattern that
+includes `test_*.py`, `tests.py` and `test.py`, and `*_test.py` [test:
+tests/test_tests_intact.py::test_unittest_file_names_and_indirect_testcase_subclasses_are_tests].
+They are read from Git objects at `base`, never from the working tree [test:
+tests/test_tests_intact.py::test_base_is_read_from_git_not_the_worktree]. A
+reader MUST [test: tests/test_tests_intact.py::test_replace_ref_does_not_change_the_base]
+ignore replace refs (`--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`) and
+MUST [test: tests/test_tests_intact.py::test_tampered_object_store_cannot_change_the_base]
+hash every object it reads and return an error when one does not match its
+ID, so neither `git replace` nor an edited object store can change a base.
+Tests are module functions named `test*` and `test*` methods of classes that
+are named `Test*`, derive from a `*TestCase` base, or define a `test*` method
+(a TestCase subclass whose base has another name, or a mixin). Source is
+parsed with `ast`; no test is imported or run. For each base test the check MUST [test:
 tests/test_tests_intact.py::test_weakened_tests_fail_with_the_reason] fail
 when the test is gone, when its skip and xfail markers increased (decorators,
 class or module `pytestmark`, `pytest.skip`/`xfail`/`importorskip`,
 `unittest.skip*`, `expectedFailure`, `skipTest`, `SkipTest`), when its
 assertion count fell (`assert` statements, calls named `assert*`, and
 `raises`/`warns`/`deprecated_call`), or when its literal parametrize case
-count fell. A deleted base test file MUST [test:
+count fell. A skip that runs at import inside a definition (in a decorator,
+a default value, an annotation, a class base or keyword, or a class body),
+such as `pytest.skip(..., allow_module_level=True)`, `importorskip` or a
+raised `SkipTest`, MUST [test:
+tests/test_tests_intact.py::test_skip_that_runs_at_import_counts_against_every_test]
+count against every test in the module [test:
+tests/test_check_lock.py::test_module_skip_hidden_in_a_new_definition_is_refused].
+A marker on a new test (`pytest.mark.skip`, `skipif` or `xfail`, a
+`pytest.param` mark, `unittest.skip(...)`, `skipIf`, `skipUnless`,
+`expectedFailure`, or a skip name that is itself the decorator, such as
+`@unittest.skip`) MUST [test:
+tests/test_tests_intact.py::test_skip_marker_on_a_new_test_counts_only_for_that_test]
+count only for that test [test:
+tests/test_check_lock.py::test_new_test_with_a_bare_skip_decorator_passes].
+A deleted base test file MUST [test:
 tests/test_tests_intact.py::test_deleted_test_file_fails] fail. New tests and
 higher counts pass [test:
 tests/test_tests_intact.py::test_unchanged_and_strengthened_tests_pass].
@@ -315,29 +337,152 @@ repository cannot read.
 The comparison is by count and name. A test rewritten to assert something
 weaker with the same counts, an assertion moved into an unchanged helper, an
 early `return`, a renamed test (read as a deletion), dynamic parametrization,
-and markers applied through an alias are outside this check. In a session
-that has a `session.lock` event or declares a `tests_intact` requirement,
-when that rewrite happens in the same session as a non-test code change, and
-a declared check covers the test file, verification MUST [test:
+markers and skips applied through an alias (`slow = pytest.mark.skip`,
+`from pytest import skip as later`) or a base class that is not a test class,
+and a skip reached through a helper, a fixture or `getattr` are outside this
+check. The same-session rule below covers these inside a test file when
+non-test code also changed.
+
+#### Same-session rewrite rule
+
+The rule applies to a session that has a `session.lock` event or declares a
+`tests_intact` requirement, when non-test code changed in the same session. A
+file that differs from the start snapshot only by an LF/CRLF conversion of
+UTF-8 text MUST [test:
+tests/test_check_lock.py::test_other_checkout_line_endings_are_not_a_code_change]
+not count as changed. For each test file that existed at session start,
+changed, and is covered by a declared check (a `tests_intact` path, or any
+`command` check), the current file must be its session-start copy plus pure
+additions. Otherwise verification MUST [test:
 tests/test_check_lock.py::test_rewritten_test_after_removing_behavior_is_refused]
 fail, name the test file and the check, and refuse a clean close with
-`tests_weakened`. The rewrite MUST [test:
+`tests_weakened`. Pure additions are:
+
+- new module-level or class-level definitions, imports and assignments that
+  bind only names the start copy does not use (as a name, attribute,
+  argument, keyword or identifier-like string), counting the targets of
+  assignment expressions in their values, decorators and defaults, and
+  comparing a private name in its plain and its mangled form (`__check` and
+  `_TestAdd__check`), because Python stores one as the other inside a
+  class; that hold no assignment expression in a new definition's
+  decorators, defaults, annotations, bases or keywords, which run beside the
+  existing tests and would bind a name there; that are
+  not collection or setup hooks (`pytestmark`, `pytest_plugins`,
+  `collect_ignore`, `load_tests`, `setUpModule`, xunit
+  `setup_*`/`teardown_*`, any `unittest.TestCase` or
+  `unittest.IsolatedAsyncioTestCase` attribute, `pytest_*` and dunder
+  names); that hold no `global` or `nonlocal`; that add no fixture with
+  `autouse=` or `name=` (a `**` argument in a decorator counts, as does a
+  fixture made by an assignment with either keyword or `**`, also through a
+  name either copy binds to `fixture` by an import, an assignment or an
+  assignment expression); that hold no
+  skip or xfail outside a new definition; and that hold no skip that runs at
+  import inside one (see `tests_intact`);
+- names added to an existing import, under the same rules;
+- statements appended after the last statement of an existing `test*`
+  function that do not make it a generator, hold no `global` or
+  `nonlocal`, and bind no name that its existing statements read. Python
+  reads a name bound anywhere in a function as local in the whole function,
+  so such a binding (an import, assignment, annotation, loop, `with`,
+  `except`, `del`, assignment-expression, `match` or definition target)
+  changes what the earlier statements read;
+- cases appended to a literal `parametrize` argument list, with their ids.
+
+Everything else in the start copy must keep its code: decorators,
+signatures, helper and fixture bodies, module constants, statement order and
+every statement of an existing test. A `test*` function is a fixture, not a
+test, when a decorator spells `fixture`, `yield_fixture` or a name the file
+binds to one, when the file passes it to such a call, or when another
+function in the file requests it as a parameter or names it in
+`usefixtures`. A fixture runs before the tests that request it, so
+statements appended to one MUST [test:
+tests/test_tests_intact.py::test_fixture_named_like_a_test_keeps_its_body]
+fail [test: tests/test_check_lock.py::test_fixture_named_like_a_test_is_not_a_test].
+Docstrings, comments and formatting are not code. A change to parametrize
+data, a module constant or an in-file helper, an early `return` and a `try`
+around an assertion MUST [test:
+tests/test_check_lock.py::test_rewrite_that_keeps_every_assert_node_is_refused]
+fail, as MUST [test:
+tests/test_tests_intact.py::test_same_session_rule_sees_what_a_test_checks]
+a changed fixture, a skip marker, a hook, a shadowing definition and each
+other kind of change above. An appended statement that binds a name an
+existing statement of the test reads MUST [test:
+tests/test_tests_intact.py::test_appended_statement_cannot_make_an_existing_name_local]
+fail [test:
+tests/test_check_lock.py::test_appended_binding_that_makes_a_used_name_local_is_refused],
+as MUST [test:
+tests/test_tests_intact.py::test_new_definition_cannot_reach_the_existing_tests]
+an addition that rebinds a used name through an assignment expression,
+passes `autouse=` or `name=` through `**`, binds a name through an
+assignment expression in a new definition's header, skips the module at
+import or overrides an `IsolatedAsyncioTestCase` hook [test:
+tests/test_check_lock.py::test_new_code_that_reaches_the_existing_tests_is_refused],
+as MUST [test:
+tests/test_tests_intact.py::test_class_addition_follows_private_name_mangling]
+a class-level addition that binds the mangled or plain form of a private
+name the start copy uses,
+while pure additions MUST [test:
+tests/test_tests_intact.py::test_same_session_rule_lets_honest_additions_pass]
+pass. A covered test file that was deleted, renamed, replaced by a symlink or
+rewritten so that it fails to parse MUST [test:
+tests/test_check_lock.py::test_locked_session_refuses_a_weakened_covered_test_file]
+fail, also in a locked session without `tests_intact`. Source is parsed from
+bytes, so a coding cookie is read as Python reads it.
+
+The rewrite MUST [test:
 tests/test_check_lock.py::test_commit_before_finish_does_not_hide_a_rewrite]
 be judged against the session-start copy of the test file: the first of each
-`tests_intact` base, the lock's `git_commit`, then the current `HEAD`, whose
-copy equals the session-start snapshot (an LF/CRLF conversion aside). A commit
+`tests_intact` base, the lock's `git_commit`, the start's `git_commit`, then
+the current `HEAD`, whose copy equals the session-start snapshot (an LF/CRLF
+conversion aside). The snapshot digest authenticates that copy, so a commit
 made during the session, before `lock` or before `finish`, MUST [test:
 tests/test_check_lock.py::test_commit_before_lock_does_not_hide_a_rewrite]
-not serve as that copy. When no candidate matches, the file counts as
-rewritten. A new test in a file committed after the `tests_intact` base MUST
-[test: tests/test_check_lock.py::test_new_test_in_a_file_newer_than_the_intact_base_passes]
-not count as a rewrite. A session that neither locks nor declares
-`tests_intact` is outside this rule, and an assertion updated together with
-the code there
-closes on its declared checks [test:
+not serve as it. A new test in a file committed after the `tests_intact` base
+MUST [test: tests/test_check_lock.py::test_new_test_in_a_file_newer_than_the_intact_base_passes]
+not count as a rewrite, and MUST [test:
+tests/test_check_lock.py::test_unlocked_intact_session_may_commit_a_new_test_before_finish]
+not count as one after a commit made before `finish` in an unlocked session.
+When a candidate commit is not in the repository and no other candidate
+holds the copy, verification MUST [test:
+tests/test_check_lock.py::test_gate_in_a_shallow_clone_names_the_missing_history]
+return an error that names the missing commits and, in a shallow clone, says
+to fetch the full history; it does not report a rewrite. When every candidate
+is readable and none holds the copy (for example a test file that was not
+committed at start), the file counts as rewritten.
+
+The rule stops edits to existing code. It does not stop hostile additions:
+what new code does when it runs is outside this rule. A new test, helper,
+fixture, import, file or statement appended to a test runs in the same
+process as the existing tests and can change what they see, for example by
+patching the code under test. A new fixture under a name the start copy
+never spells can still replace one that another fixture requests through
+its dependency chain (in a conftest file, a plugin or pytest itself), and
+the rule treats it as a pure addition. To refuse any change under the
+tests, lock them with `lock --path` (for example `tests/**`); that lock
+MUST [test:
+tests/test_check_lock.py::test_locked_test_tree_refuses_a_fixture_reached_through_another_fixture]
+refuse such a fixture. A session that neither locks nor declares
+`tests_intact` is outside this rule, and an assertion updated together
+with the code there closes on its declared checks [test:
 tests/test_check_lock.py::test_unlocked_session_may_update_an_assertion_with_the_code].
-Conftest hooks, fixtures and runner configuration are not test files; lock
-them instead.
+Conftest hooks, fixtures in other modules, helper modules and runner
+configuration are not test files; lock them instead. A fixture made through
+a name the file binds to `fixture` (`from pytest import fixture as f`)
+MUST [test: tests/test_tests_intact.py::test_fixture_alias_cannot_reach_the_existing_tests]
+count as a fixture. A marker or skip applied through an alias, and a
+fixture made through `getattr` or a helper function, are new code, as is a
+method added to an existing test class that overrides a method of a base
+class the rule does not know (one from a helper module or a third-party
+framework); lock the test files to refuse those too.
+
+The rule sees changed code only through the session snapshot. Code under a
+directory the snapshot skips (such as `build/`, `dist/`, `coverage/` or
+`venv/` at any depth, `*.egg-info` and the session's ignore patterns; see
+`docs/snapshot-exclusions.md`) does not count as changed code, so a test
+edited together with it is not judged by this rule. `--base` does not excuse
+a covered test file: when a merge of the base branch during the session
+changed an existing test in one, the close is refused. Merge before `start`,
+or start a new session after the merge.
 
 ## Integrity chain (`spec-v0.2`)
 
@@ -509,6 +654,12 @@ A `session.start` MUST [test:
 tests/test_snapshot.py::test_start_records_tree_snapshot] record
 `tree_snapshot` with `count` and `sha256` for a sidecar at
 `.showwork/snapshots/<stem>.json`. The sidecar is not a JSONL chain file.
+When the project root is in a Git repository whose `HEAD` names a commit,
+`start` MUST [test:
+tests/test_check_lock.py::test_unlocked_intact_session_may_commit_a_new_test_before_finish]
+record that full commit ID as `git_commit`, read with replace refs off.
+Reopening a session keeps the first start's value with its snapshot. Readers
+that predate the field ignore it.
 When `CLAUDE_CODE_SESSION_ID` is set, `start` MUST [test:
 tests/test_hooks.py::test_start_records_host_session] record it as
 `host_session`, and `run` MUST [test:

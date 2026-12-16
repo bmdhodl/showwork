@@ -3,6 +3,58 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- The same-session rule and `tests_intact` close more gaps found in a second
+  review of the #198 follow-up (details in the private advisory). A
+  class-level addition is compared with the start copy's names in both the
+  plain and the mangled form of a private name, so an addition can no longer
+  replace a private helper or constant under its other spelling. A new
+  definition may not hold an assignment expression in its decorators,
+  defaults, annotations or bases, and a fixture made through a name the file
+  binds to `pytest.fixture` may not take `autouse=` or `name=` either. A
+  fixture whose name starts with `test` keeps its exact body like any other
+  fixture; the rule finds one by its decorator, an alias of it, or a
+  function in the file that requests it. A bare `@unittest.skip` on a new
+  test now counts only for that test, so that honest change is no longer
+  refused. SPEC.md and `docs/locked-checks.md` now say plainly that the rule
+  stops edits to existing code, not hostile additions, and that a new
+  fixture can replace one another fixture requests; lock the test files to
+  refuse that.
+- The same-session rule and `tests_intact` close more gaps found in review of
+  the #198 follow-up (details in the private advisory). A statement appended
+  to an existing test may no longer bind a name the test already reads,
+  because Python then treats that name as local in the whole test. An
+  assignment expression in a new statement, decorator or default counts as a
+  binding. A `**` argument in a new decorator, and a fixture made by an
+  assignment with `autouse=`, `name=` or `**`, are refused. A skip that runs
+  at import inside a definition (a decorator, default value, class base or
+  class body) now counts against every test in the module for
+  `tests_intact`, and the rule refuses it in a new definition; a marker on a
+  new test still counts only for that test. `IsolatedAsyncioTestCase`
+  attributes count as hooks. SPEC.md and `docs/locked-checks.md` now state
+  that code in a directory the snapshot skips is not judged as changed code,
+  that `--base` does not excuse a covered test file, and how to import a new
+  name that collides with an attribute name.
+- The same-session rule of `showwork lock` and `tests_intact` now checks what
+  a covered test file holds, not only its `assert` statements (#198
+  follow-up). In a locked or `tests_intact` session that also changed
+  non-test code, a covered test file must keep all of its session-start code.
+  New tests, statements after an existing test's last statement, new import
+  names and new parametrize cases may be added; changed data, constants,
+  helpers, fixtures, decorators or test bodies, new hooks and shadowing
+  definitions are refused with `tests_weakened`. A deleted, renamed,
+  symlinked or unparsable covered test file now fails instead of being
+  skipped. `tests_intact` and the rule read Git objects with replace refs off
+  and check each object against its ID. `session.start` records
+  `git_commit`, so a new test committed before `finish` in an unlocked
+  `tests_intact` session passes. A gate in a shallow clone that lacks the
+  start or lock commit reports the missing history instead of a rewrite, and
+  a checkout with other line endings no longer counts as a code change. Test
+  files now include `test*.py` (so `tests.py`), and a class that defines
+  `test*` methods counts as a test class. The gate's other reads of a
+  trusted revision (`--base`, `--require-tracked`, changed sessions and the
+  legacy baseline) also ignore replace refs. SPEC.md and
+  `docs/locked-checks.md` state the rule and its limits, including that new
+  code is not analyzed.
 - New `showwork lock` and `tests_intact` check type refuse a clean close when
   the agent moved its own finish line (#179). `lock` records a `session.lock`
   event with the requirements digest and the SHA-256 of each command script

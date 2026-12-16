@@ -11,9 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 from pathlib import Path
 
+from .gitread import head_commit
 from .snapshot import (
     _git_line_endings_only,
     _hash_file,
@@ -77,14 +77,12 @@ def record_lock(root: Path, session: str, patterns: list[str] | None = None) -> 
         raise ValueError("lock the checks before recording completion claims")
     patterns = validate_ignore_patterns(patterns, label="lock --path")
     files = lock_targets(root, requirements, patterns)
-    head = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
-                          capture_output=True, text=True, timeout=15)
     return record_event(
         root, LOCK_EVENT, session, lock_format=LOCK_FORMAT,
         requirement_ids=[row.get("requirement_id") for row in requirements],
         requirements_sha256=requirements_digest(requirements),
         lock_patterns=patterns, locked_files=files,
-        git_commit=head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else None)
+        git_commit=head_commit(root))
 
 
 def _lock_error(lock: dict) -> str | None:

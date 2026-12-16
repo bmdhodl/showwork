@@ -12,6 +12,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from .gitread import git_argv, git_env
+
 
 def requirement_records(root: Path, session: str) -> list[dict]:
     from .ledger import load_all_events
@@ -131,14 +133,14 @@ def resolve_base(root: Path, base: str) -> str:
     if not base or base.startswith("-"):
         raise ValueError("base must be a Git revision")
     resolved = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
-        capture_output=True, text=True, timeout=15)
+        git_argv(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"),
+        capture_output=True, text=True, timeout=15, env=git_env())
     if resolved.returncode:
         raise ValueError(f"cannot resolve base {base!r} to a commit; fetch it with full history")
     commit = resolved.stdout.strip()
     contains = subprocess.run(
-        ["git", "-C", str(root), "merge-base", "--is-ancestor", "HEAD", commit],
-        capture_output=True, timeout=15)
+        git_argv(root, "merge-base", "--is-ancestor", "HEAD", commit),
+        capture_output=True, timeout=15, env=git_env())
     if contains.returncode == 0:
         raise ValueError(f"base {base!r} already contains HEAD, so it cannot tell this change "
                          "from its base; pass the branch this change merges into")
@@ -199,8 +201,8 @@ def release_gate(root: Path, session: str, *, require_tracked: bool = False,
                  session_events_path(root, session).relative_to(root).as_posix(),
                  snapshot_file(ledger_dir(root), session_file_stem(session)).relative_to(root).as_posix()]
         for rel in paths:
-            result = subprocess.run(["git", "-C", str(root), "show", f"HEAD:{rel}"],
-                                    capture_output=True, timeout=15)
+            result = subprocess.run(git_argv(root, "show", f"HEAD:{rel}"),
+                                    capture_output=True, timeout=15, env=git_env())
             path = root / rel
             if (result.returncode or not path.is_file()
                     or result.stdout.replace(b"\r\n", b"\n") != path.read_bytes().replace(b"\r\n", b"\n")):
@@ -221,14 +223,15 @@ def changed_sessions(root: Path, base: str) -> list[str]:
     # Comparing branch tips treats receipts added only on main as PR deletions.
     # Use the same fork-point comparison as a pull request's Files changed view.
     merge_base = subprocess.run(
-        ["git", "-C", str(root), "merge-base", base, "HEAD"],
-        capture_output=True, text=True, timeout=15)
+        git_argv(root, "merge-base", base, "HEAD"),
+        capture_output=True, text=True, timeout=15, env=git_env())
     if merge_base.returncode:
         raise ValueError("cannot resolve a common receipt base; fetch both revisions "
                          "and use actions/checkout with fetch-depth: 0")
     base = merge_base.stdout.strip()
-    diff = subprocess.run(["git", "-C", str(root), "diff", "--no-renames", "--name-only", base, "HEAD",
-                           "--", ".showwork/"], capture_output=True, text=True, timeout=15)
+    diff = subprocess.run(git_argv(root, "diff", "--no-renames", "--name-only", base, "HEAD",
+                                   "--", ".showwork/"), capture_output=True, text=True, timeout=15,
+                          env=git_env())
     if diff.returncode:
         raise ValueError("cannot resolve changed receipt paths")
     paths = set(diff.stdout.splitlines())
@@ -237,8 +240,8 @@ def changed_sessions(root: Path, base: str) -> list[str]:
     # Read baseline IDs too: deleting a bad receipt must not hide it behind a new one.
     for rel in paths:
         if rel.startswith(".showwork/sessions/") and rel.endswith(".jsonl"):
-            previous = subprocess.run(["git", "-C", str(root), "show", f"{base}:{rel}"],
-                                      capture_output=True, text=True, timeout=15)
+            previous = subprocess.run(git_argv(root, "show", f"{base}:{rel}"),
+                                      capture_output=True, text=True, timeout=15, env=git_env())
             if previous.returncode == 0:
                 for line in previous.stdout.splitlines():
                     if line.strip() and not line.lstrip().startswith("#"):

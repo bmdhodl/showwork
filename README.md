@@ -182,9 +182,12 @@ refuse with `locked_checks_changed` when a locked file or requirement changed,
 and with `tests_weakened` when `tests_intact` finds a deleted test file or
 test, a new skip or xfail, or fewer assertions or parametrize cases than at
 the pinned commit (`HEAD` when the requirement was declared). In a locked
-or `tests_intact` session, a test file covered by a declared check and
-rewritten in the same session as the code is refused, and the refusal names
-that test file and the check. Adding tests passes. See
+or `tests_intact` session that also changed non-test code, a covered test
+file must keep all of its session-start code: a changed expected value,
+parametrize case, constant, helper or fixture, an early `return`, a new
+skip, a statement appended to a test that rebinds a name the test reads, or
+a deleted or renamed test file is refused, and the refusal names that test
+file and the check. Adding tests passes. See
 [locked checks](docs/locked-checks.md).
 
 ## Limits and trust
@@ -206,11 +209,15 @@ of the actual outcome.
   weaker with the same count still passes that check alone, as does an
   assertion weakened inside a helper, an early `return`, or a marker applied
   through an alias. A renamed test reads as a deletion. In a locked or
-  `tests_intact` session, if that rewritten test file is covered by a
-  declared check and non-test code also changed in the same session, finish
-  refuses and names the test file and the check.
-  Lock conftest files, fixtures and runner configuration; `tests_intact` does
-  not read them.
+  `tests_intact` session that also changed non-test code, a covered test
+  file must keep its session-start code, so those rewrites are refused there.
+  New code (a new test, helper, fixture or file) is not analyzed and can
+  still change what the existing tests see when it runs: the rule stops
+  edits to existing code, not hostile additions. Lock conftest files, helper
+  modules, fixtures and runner configuration with `--path`, or the whole test
+  tree to forbid any change; `tests_intact` does not read them. The rule sees
+  changed code through the session snapshot, so code under a skipped
+  directory such as `build/` or `dist/` does not count as changed code.
 - A lock lives in the same agent-writable ledger. It catches changes made
   after the lock, but not an agent that never locks or rewrites a whole
   unanchored session file. The owner should run `lock` and commit the
