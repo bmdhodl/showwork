@@ -44,6 +44,9 @@ non-test code changed in the same session.
 | Drops literal parametrize cases | `tests_intact` | `tests_weakened` | `parametrize cases fell from 3 to 1: ...` |
 | Breaks the code and changes a covered test file so the suite still passes: new expected values, parametrize data, a module constant, an in-file helper or fixture, an early `return`, a `try` around an assertion, a skip marker, a shadowing definition | same-session rule | `tests_weakened` | `test file tests/test_calc.py covered by check 'suite' was edited in the same session as the code: test test_add has changed decorators (a marker, fixture or parametrize data)` |
 | Breaks the code and appends a statement to a test that binds a name the test already reads | same-session rule | `tests_weakened` | `... test test_rejects_bad_input gains a statement that binds 'parse', which turns its existing use of 'parse' into a local name` |
+| Breaks the code and adds a class-level helper spelled as the mangled form of a private helper (`_TestAdd__check` for `__check`) | same-session rule | `tests_weakened` | `... line 14 redefines '_TestAdd__check', which the session-start copy uses` |
+| Breaks the code and adds a definition whose default, annotation or base binds a name through `:=` | same-session rule | `tests_weakened` | `... adds '_helper' with an assignment expression in its decorators, defaults, annotations or bases, ...` |
+| Breaks the code and appends a statement to a fixture named `test_env` | same-session rule | `tests_weakened` | `... function test_env has a changed body` |
 | Breaks the code and deletes, renames or symlinks a covered test file | same-session rule | `tests_weakened` | `... was edited in the same session as the code: the file was deleted or renamed` |
 
 `finish` exits `2`, prints `REFUSED ... (locked_checks_changed)` or
@@ -83,10 +86,15 @@ are:
 
 - new tests, test classes, helpers, constants and imports whose names the
   start copy does not use anywhere (an assignment expression in a value,
-  decorator or default counts as a name), and that are not collection or
-  setup hooks (`pytestmark`, `load_tests`, `setUp`, `setup_module`, any
+  decorator or default counts as a name, and a private name counts in its
+  plain and mangled forms, so `_TestAdd__check` in class `TestAdd`
+  collides with `__check`), and that are not collection or setup hooks
+  (`pytestmark`, `load_tests`, `setUp`, `setup_module`, any
   `unittest.TestCase` or `unittest.IsolatedAsyncioTestCase` attribute,
-  `pytest_*`, dunder names);
+  `pytest_*`, dunder names). A new definition may not hold an assignment
+  expression in its decorators, defaults, annotations or bases: those run
+  beside the existing tests, and the name they bind can become an autouse
+  fixture there;
 - new statements after the last statement of an existing test, if they bind
   no name that test already reads. Python treats a name bound anywhere in a
   function as local in all of it, so such a binding changes what the
@@ -99,12 +107,18 @@ parametrize data, module constant, helper or fixture body, a statement
 inserted before or around an existing one, a new decorator, a reordered
 statement, or a new definition that reuses a name the file uses all count as
 a rewrite. So do an autouse or `name=` fixture (also through a `**`
-argument or an assignment), a `global` rebinding, a skip outside a new test,
-a skip that runs at import inside a new definition, and a test turned into a
-generator. A new test may carry its own skip or xfail marker. Docstrings,
-comments and formatting do not count. A covered test file that was deleted,
-renamed, replaced by a symlink or no longer parses fails. A checkout with
-other line endings is not a code change.
+argument, an assignment, or a name the file binds to `pytest.fixture`), a
+`global` rebinding, a skip outside a new test, a skip that runs at import
+inside a new definition, and a test turned into a generator. A fixture
+keeps its exact body even when its name starts with `test` (`test_env`,
+`test_client`), because it runs before the tests that request it. A `test*`
+function counts as a fixture when its decorator spells `fixture` or a name
+the file binds to it, when the file passes it to such a call, or when
+another function in the file requests it by name. A new test may carry its
+own skip or xfail marker, including a bare `@unittest.skip`. Docstrings,
+comments and formatting do not count. A covered test file that was
+deleted, renamed, replaced by a symlink or no longer parses fails. A checkout
+with other line endings is not a code change.
 
 The rewrite is judged against the session-start copy of the test file. It is
 read from the first of each `tests_intact` base, the commit `lock` recorded,
@@ -130,11 +144,15 @@ under another name (`from calc import mul as multiply`).
   the assertions. The same-session rule catches those only when non-test
   code also changed. A test-only session that weakens a test is caught only
   by `tests_intact` counts, or by locking the test files.
-- New code is not analyzed. A new test, helper, import, conftest or test file
-  runs in the same process as the existing tests and can change what they
-  see, for example by patching the code under test or ending the run early.
-  The same-session rule checks that existing code was kept, not what new code
-  does. To refuse every change under the tests, lock them with `--path`.
+- New code is not analyzed. The rule stops edits to existing code, not
+  hostile additions. A new test, helper, fixture, import, conftest, test file
+  or statement appended to a test runs in the same process as the existing
+  tests and can change what they see, for example by patching the code under
+  test or ending the run early. A new fixture under a name the file never
+  spells can still replace one that a conftest, plugin or pytest fixture
+  requests. The same-session rule checks that existing code was kept, not
+  what new code does. To refuse every change under the tests, lock them with
+  `--path 'tests/**'`.
 - Helper modules, fixtures in conftest files, plugins and runner
   configuration are not test files. Lock them with `--path`. A method added
   to an existing test class can override a method of a base class the rule

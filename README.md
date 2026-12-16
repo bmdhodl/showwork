@@ -211,8 +211,9 @@ of the actual outcome.
   through an alias. A renamed test reads as a deletion. In a locked or
   `tests_intact` session that also changed non-test code, a covered test
   file must keep its session-start code, so those rewrites are refused there.
-  New code (a new test, helper or file) is not analyzed and can still change
-  what the existing tests see when it runs. Lock conftest files, helper
+  New code (a new test, helper, fixture or file) is not analyzed and can
+  still change what the existing tests see when it runs: the rule stops
+  edits to existing code, not hostile additions. Lock conftest files, helper
   modules, fixtures and runner configuration with `--path`, or the whole test
   tree to forbid any change; `tests_intact` does not read them. The rule sees
   changed code through the session snapshot, so code under a skipped

@@ -16,7 +16,9 @@ gain cases, and an import may gain names, but nothing that existed may be
 removed, changed, wrapped, reordered or shadowed. An appended statement may not
 bind a name the test already reads, because Python would then read that name
 as a local for the whole test. A deleted, renamed, symlinked or unparsable
-test file fails. See `rewrite_reason`.
+test file fails. See `rewrite_reason`. The rule stops edits to existing code;
+it does not stop new code that changes what the existing tests see when it
+runs. Locking the test files refuses that.
 
 The session-start copy is read from Git objects: the first commit among each
 `tests_intact` base, the commit the lock recorded, the commit the session
@@ -33,6 +35,7 @@ import re
 import subprocess
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 
 from .gitread import git_argv, git_env
 
@@ -111,15 +114,17 @@ def _skip_marks(node: ast.AST) -> int:
     return sum(_terminal(n) in SKIP_NAMES for n in ast.walk(node))
 
 
-def _skip_actions(node: ast.AST) -> int:
+def _skip_actions(node: ast.AST, decorator: bool = False) -> int:
     """Skip names in `node` that skip a whole module when they run at import.
 
     A marker labels only the item it decorates: `pytest.mark.skip`, `xfail`
     and `skipif`, unittest's `skipIf`, `skipUnless` and `expectedFailure`,
-    and `skip(...)` called with plain arguments (`unittest.skip("why")`;
-    pytest's `skip` fails the import without `allow_module_level`). Every
-    other skip name counts: `importorskip`, `SkipTest`, `skipTest`, and a
-    `skip` called with `allow_module_level` or `**` or passed on uncalled.
+    `skip(...)` called with plain arguments (`unittest.skip("why")`;
+    pytest's `skip` fails the import without `allow_module_level`), and a
+    skip name that is itself a decorator (`@unittest.skip`), when `node` is
+    that decorator. Every other skip name counts: `importorskip`,
+    `SkipTest`, `skipTest`, and a `skip` called with `allow_module_level` or
+    `**` or passed on uncalled.
     """
     plain_calls = {id(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)
                    and all(k.arg not in (None, "allow_module_level") for k in n.keywords)}
@@ -131,6 +136,8 @@ def _skip_actions(node: ast.AST) -> int:
         if isinstance(n, ast.Attribute) and _terminal(n.value) == "mark":
             continue
         if name in ("skip", "xfail") and id(n) in plain_calls:
+            continue
+        if decorator and n is node:
             continue
         count += 1
     return count
@@ -165,6 +172,12 @@ def _definition_parts(stmt: ast.stmt) -> list[ast.AST]:
         for inner in stmt.body:
             parts += _definition_parts(inner)
     return parts
+
+
+def _import_time_skips(definition: ast.stmt) -> int:
+    """Skip actions in the parts of a definition that run at import."""
+    decorators = {id(d) for n in ast.walk(definition) if isinstance(n, DEFINITIONS) for d in n.decorator_list}
+    return sum(_skip_actions(part, decorator=id(part) in decorators) for part in _definition_parts(definition))
 
 
 def _assertions(function: ast.AST) -> int:
@@ -230,8 +243,7 @@ def scan_source(source: str | bytes) -> dict[str, dict]:
     # runs at import inside a definition: in a decorator, a default value, a
     # class base or a class body.
     module_skips = sum(_skip_marks(s) for s in _non_definitions(tree.body))
-    module_skips += sum(_skip_actions(part) for s in tree.body if isinstance(s, DEFINITIONS)
-                        for part in _definition_parts(s))
+    module_skips += sum(_import_time_skips(s) for s in tree.body if isinstance(s, DEFINITIONS))
     _collect(tree.body, "", module_skips, tests)
     return tests
 
@@ -286,6 +298,15 @@ def _start_names(tree: ast.AST) -> set[str]:
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isidentifier():
             names.add(node.value)
     return names
+
+
+def _uses(name: str, names: set[str]) -> bool:
+    """True when `name`, or the private name it is the mangled form of, is in `names`.
+
+    `names` holds the start copy's names with their mangled forms, so this
+    matches both spellings of a private name: `__x` and `_Class__x`.
+    """
+    return not _with_mangled_forms({name}).isdisjoint(names)
 
 
 def _is_hook(name: str, hooks: frozenset[str]) -> bool:
@@ -443,7 +464,94 @@ def _fixture_reach(nodes: list[ast.AST]) -> str | None:
     return None
 
 
-def _added_statement_problem(stmt: ast.stmt, names: set[str], hooks: frozenset[str]) -> str | None:
+class _Context(NamedTuple):
+    """What a comparison reads once from the two copies of a test file."""
+
+    names: set[str]  # every name the start copy uses, with the mangled forms of private names
+    spellings: frozenset[str]  # names that make a fixture in either copy
+    reaching: frozenset[str]  # spellings bound with autouse=, name= or **
+    fixtures: frozenset[str]  # the start copy's test* functions that act as fixtures
+
+
+def _bindings_from(nodes: list[ast.AST]) -> list[tuple[set[str], ast.expr]]:
+    """(names, value) for each assignment and assignment expression in `nodes`."""
+    found = []
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            found.append(({n for t in node.targets for n in (_target_names(t) or [])}, node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            found.append((set(_target_names(node.target) or []), node.value))
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            found.append(({node.target.id}, node.value))
+    return found
+
+
+def _fixture_spellings(trees: list[ast.AST]) -> tuple[frozenset[str], frozenset[str]]:
+    """Names that make a fixture in `trees`, and those bound with a reach keyword.
+
+    These are `fixture`, `yield_fixture`, import aliases of them
+    (`from pytest import fixture as fx`) and names bound from them
+    (`fx = pytest.fixture(scope="module")`), followed through any chain of
+    aliases. A name bound from one with `autouse=`, `name=` or `**`, or
+    from a name that does, also reaches.
+    """
+    nodes = [node for tree in trees for node in ast.walk(tree)]
+    spellings = set(FIXTURE_NAMES)
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            spellings.update((a.asname or a.name).split(".")[0] for a in node.names
+                             if a.name.rsplit(".", 1)[-1] in FIXTURE_NAMES)
+    reaching: set[str] = set()
+    bindings = [(bound, {_terminal(n) for n in ast.walk(value)}, _fixture_reach([value]) is not None)
+                for bound, value in _bindings_from(nodes)]
+    grew = True
+    while grew:  # the sets only grow, so this ends
+        grew = False
+        for bound, terminals, reach in bindings:
+            if not terminals & spellings:
+                continue
+            if not bound <= spellings:
+                spellings |= bound
+                grew = True
+            if (reach or terminals & reaching) and not bound <= reaching:
+                reaching |= bound
+                grew = True
+    return frozenset(spellings), frozenset(reaching)
+
+
+def _fixture_like_tests(tree: ast.AST, spellings: frozenset[str]) -> frozenset[str]:
+    """`test*` functions in the start copy that act as fixtures, not tests.
+
+    A fixture runs before the tests that request it, so it keeps its exact
+    body even when its name starts with `test`. A function counts when a
+    decorator holds a fixture spelling, when it is passed to a call that
+    holds one, or when another function requests it as a parameter or
+    `usefixtures` names it.
+    """
+    def spells_fixture(expr: ast.AST) -> bool:
+        return any(_terminal(n) in spellings for n in ast.walk(expr))
+
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            used.add(node.arg)
+        elif isinstance(node, ast.Call) and spells_fixture(node.func):
+            used.update(a.id for a in node.args if isinstance(a, ast.Name))
+        elif isinstance(node, ast.Call) and _terminal(node.func) == "usefixtures":
+            used.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
+    return frozenset(
+        node.name for node in ast.walk(tree)
+        if isinstance(node, FUNCTIONS) and node.name.startswith("test")
+        and (node.name in used or any(spells_fixture(d) for d in node.decorator_list)))
+
+
+def _read_context(old_tree: ast.AST, new_tree: ast.AST) -> _Context:
+    spellings, reaching = _fixture_spellings([old_tree, new_tree])
+    return _Context(_with_mangled_forms(_start_names(old_tree)), spellings, reaching,
+                    _fixture_like_tests(old_tree, spellings))
+
+
+def _added_statement_problem(stmt: ast.stmt, context: _Context, hooks: frozenset[str]) -> str | None:
     """Why a statement added to an existing module or class body is not a pure addition."""
     if isinstance(stmt, ast.Pass) or _is_docstring(stmt):
         return None
@@ -455,27 +563,35 @@ def _added_statement_problem(stmt: ast.stmt, names: set[str], hooks: frozenset[s
                 "the existing tests; only new definitions, imports and assignments may be added")
     # An assignment expression in a value, decorator or default binds here too.
     for name in sorted(set(bound) | _scope_bindings([stmt])):
-        if name in names:
+        if _uses(name, context.names):
             return f"line {line} redefines {name!r}, which the session-start copy uses"
         if _is_hook(name, hooks):
             return f"line {line} adds {name!r}, which changes how the existing tests are collected or run"
     if _rebinds_globals(stmt):
         return f"line {line} adds a global or nonlocal rebinding"
     if isinstance(stmt, DEFINITIONS):
-        reach = _fixture_reach(stmt.decorator_list)
+        # The header runs in this module or class, so a name it binds lands
+        # beside the existing tests, where pytest can collect it as a fixture.
+        if _walrus_targets(_header(stmt)):
+            return (f"line {line} adds {stmt.name!r} with an assignment expression in its decorators, "
+                    "defaults, annotations or bases, which binds a name beside the existing tests")
+        reach = _fixture_reach(stmt.decorator_list) or next(
+            (f"{name!r}, a fixture made with autouse=, name= or **," for d in stmt.decorator_list
+             for name in [_terminal(n) for n in ast.walk(d)] if name in context.reaching), None)
         if reach:
             return (f"line {line} adds {stmt.name!r} with {reach} in a decorator, which can reach "
                     "the existing tests")
-        if any(_skip_actions(part) for part in _definition_parts(stmt)):
+        if _import_time_skips(stmt):
             return (f"line {line} adds {stmt.name!r} with a skip that runs at import, which skips "
                     "the existing tests")
         return None
     if _skip_marks(stmt):
         return f"line {line} adds a skip or xfail outside a new test"
-    if any(_terminal(node) in FIXTURE_NAMES for node in ast.walk(stmt)):
-        reach = _fixture_reach([stmt])
-        if reach:
-            return f"line {line} makes a fixture with {reach}, which can reach the existing tests"
+    terminals = {_terminal(node) for node in ast.walk(stmt)}
+    reach = _fixture_reach([stmt]) if terminals & context.spellings else None
+    if reach or terminals & context.reaching:
+        return (f"line {line} makes a fixture with {reach or 'autouse=, name= or **'}, which can reach "
+                "the existing tests")
     return None
 
 
@@ -505,7 +621,12 @@ def _decorators_problem(old: list[ast.expr], new: list[ast.expr], where: str) ->
     return f"{where} has changed decorators (a marker, fixture or parametrize data)"
 
 
-def _function_problem(old, new, where: str) -> str | None:
+def _is_test_function(function: ast.FunctionDef | ast.AsyncFunctionDef, context: _Context) -> bool:
+    """A `test*` function that is not one of the start copy's fixtures."""
+    return function.name.startswith("test") and function.name not in context.fixtures
+
+
+def _function_problem(old, new, where: str, context: _Context) -> str | None:
     if type(old) is not type(new):
         return f"{where} changed between def and async def"
     if (not _same(old.args, new.args) or not _same(old.returns, new.returns)
@@ -515,7 +636,7 @@ def _function_problem(old, new, where: str) -> str | None:
     if problem:
         return problem
     old_body, new_body = _body(old.body), _body(new.body)
-    if not old.name.startswith("test"):
+    if not _is_test_function(old, context):
         return None if _same_list(old_body, new_body) else f"{where} has a changed body"
     if not _same_list(old_body, new_body[:len(old_body)]):
         return f"{where} has an existing statement removed, changed, wrapped or preceded by a new one"
@@ -545,55 +666,55 @@ def _counterpart(old: ast.stmt, new: ast.stmt) -> bool:
     return _same(old, new)
 
 
-def _describe(stmt: ast.stmt, prefix: str) -> str:
+def _describe(stmt: ast.stmt, prefix: str, context: _Context) -> str:
     if isinstance(stmt, FUNCTIONS):
-        return f"{'test' if stmt.name.startswith('test') else 'function'} {prefix}{stmt.name}"
+        return f"{'test' if _is_test_function(stmt, context) else 'function'} {prefix}{stmt.name}"
     if isinstance(stmt, ast.ClassDef):
         return f"class {prefix}{stmt.name}"
     return f"the statement on line {getattr(stmt, 'lineno', '?')} of the session-start copy"
 
 
-def _pair_problem(old: ast.stmt, new: ast.stmt, names: set[str], prefix: str) -> str | None:
-    where = _describe(old, prefix)
+def _pair_problem(old: ast.stmt, new: ast.stmt, context: _Context, prefix: str) -> str | None:
+    where = _describe(old, prefix, context)
     if isinstance(old, FUNCTIONS):
-        return _function_problem(old, new, where)
+        return _function_problem(old, new, where, context)
     if isinstance(old, ast.ClassDef):
         if (not _same_list(old.bases, new.bases) or not _same_list(old.keywords, new.keywords)
                 or not _same_list(getattr(old, "type_params", []), getattr(new, "type_params", []))):
             return f"{where} has changed bases"
         problem = _decorators_problem(old.decorator_list, new.decorator_list, where)
-        return problem or _body_problem(_body(old.body), _body(new.body), names, CLASS_HOOKS,
+        return problem or _body_problem(_body(old.body), _body(new.body), context, CLASS_HOOKS,
                                         f"{prefix}{old.name}.")
     if isinstance(old, (ast.Import, ast.ImportFrom)):
         kept = {(a.name, a.asname) for a in old.names}
         extra = [a for a in new.names if (a.name, a.asname) not in kept]
         for alias in extra:
             name = (alias.asname or alias.name).split(".")[0]
-            if name in names:
+            if _uses(name, context.names):
                 return f"{where} now also binds {name!r}, which the session-start copy uses"
             if _is_hook(name, MODULE_HOOKS):
                 return f"{where} now also binds {name!r}, which changes how tests are collected or run"
     return None
 
 
-def _body_problem(old_body: list[ast.stmt], new_body: list[ast.stmt], names: set[str],
+def _body_problem(old_body: list[ast.stmt], new_body: list[ast.stmt], context: _Context,
                   hooks: frozenset[str], prefix: str) -> str | None:
     """Match each start statement in order; everything between must be a pure addition."""
     j = 0
     for old in old_body:
         k = next((i for i in range(j, len(new_body)) if _counterpart(old, new_body[i])), None)
         if k is None:
-            return f"{_describe(old, prefix)} was removed, changed or moved"
+            return f"{_describe(old, prefix, context)} was removed, changed or moved"
         for stmt in new_body[j:k]:
-            problem = _added_statement_problem(stmt, names, hooks)
+            problem = _added_statement_problem(stmt, context, hooks)
             if problem:
                 return problem
-        problem = _pair_problem(old, new_body[k], names, prefix)
+        problem = _pair_problem(old, new_body[k], context, prefix)
         if problem:
             return problem
         j = k + 1
     for stmt in new_body[j:]:
-        problem = _added_statement_problem(stmt, names, hooks)
+        problem = _added_statement_problem(stmt, context, hooks)
         if problem:
             return problem
     return None
@@ -607,7 +728,7 @@ def rewrite_reason(before: str | bytes, after: str | bytes) -> str | None:
     copy does not parse.
     """
     old_tree, new_tree = ast.parse(before), ast.parse(after)
-    return _body_problem(_body(old_tree.body), _body(new_tree.body), _start_names(old_tree),
+    return _body_problem(_body(old_tree.body), _body(new_tree.body), _read_context(old_tree, new_tree),
                          MODULE_HOOKS, "")
 
 

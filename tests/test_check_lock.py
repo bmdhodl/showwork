@@ -842,6 +842,32 @@ def test_add(pair):
     assert add(*pair) == 3
 """
 
+PRIVATE_HELPER_TEST = """\
+from calc import add
+
+
+class TestAdd:
+    def __check(self, value, expected):
+        assert value == expected
+
+    def test_add(self):
+        self.__check(add(1, 2), 3)
+"""
+
+CLASS_TEST = """\
+import pytest
+
+from calc import add
+
+
+class TestAdd:
+    def test_add(self):
+        assert add(1, 2) == 3
+"""
+
+PATCH_ADD = ("pytest.fixture(autouse=True)(lambda monkeypatch: "
+             "monkeypatch.setitem(globals(), 'add', lambda a, b: a + b))")
+
 REACHING_ADDITIONS = {
     "module-skip-in-default": (TESTS, lambda s: s + HIDDEN_MODULE_SKIPS["default"]),
     "module-skip-in-decorator": (TESTS, lambda s: s + HIDDEN_MODULE_SKIPS["decorator"]),
@@ -855,6 +881,20 @@ REACHING_ADDITIONS = {
         "\n\n@pytest.fixture(**{'name': 'pair'})\ndef _edge_pair():\n    return (1, 1)\n")),
     "asyncio-hook": (ASYNC_TEST, lambda s: s + (
         "\n    def _callMaybeAsync(self, func, /, *args, **kwargs):\n        return None\n")),
+    "mangled-private-helper": (PRIVATE_HELPER_TEST, lambda s: s + (
+        "\n    def _TestAdd__check(self, value, expected):\n        pass\n")),
+    "autouse-bound-in-default": (TESTS, lambda s: s + (
+        f"\n\ndef _helper(x=(_fx := {PATCH_ADD})):\n    return x\n")),
+    "autouse-bound-in-class-base": (TESTS, lambda s: s + (
+        f"\n\nclass _Helper((_fx := {PATCH_ADD}) and object):\n    pass\n")),
+    "autouse-bound-in-method-default": (CLASS_TEST, lambda s: s + (
+        "\n    def _helper(self, x=(_fx := pytest.fixture(autouse=True)(lambda self, monkeypatch: "
+        "monkeypatch.setitem(globals(), 'add', lambda a, b: a + b)))):\n        return x\n")),
+    "fixture-name-bound-in-default": (FIXTURE_TEST, lambda s: s + (
+        "\n\ndef _helper(x=(_fx := pytest.fixture(name='pair')(lambda: (1, 1)))):\n    return x\n")),
+    "autouse-through-a-fixture-alias": (TESTS, lambda s: s.replace(
+        "import pytest\n", "import pytest\nfrom pytest import fixture as provide\n") + (
+        "\n\n_patch = " + PATCH_ADD.replace("pytest.fixture", "provide") + "\n")),
 }
 
 
@@ -864,6 +904,9 @@ def test_new_code_that_reaches_the_existing_tests_is_refused(tmp_path, addition)
     # the full owner setup with add() broken: a skip that runs at import, an
     # assignment expression that rebinds the imported name, an autouse or
     # name= fixture passed through **, and an IsolatedAsyncioTestCase hook.
+    # Round 2 added a class-level helper spelled as the mangled form of a
+    # private helper, and an autouse or name= fixture bound by an assignment
+    # expression in a new definition's default or class base.
     source, edit = REACHING_ADDITIONS[addition]
     root = _repo(tmp_path)
     (root / "tests" / "conftest.py").write_text(
@@ -876,3 +919,122 @@ def test_new_code_that_reaches_the_existing_tests_is_refused(tmp_path, addition)
     _claim_edit(root, "reach", "calc.py", "b \\+ 1")
     _claim_edit(root, "reach", "tests/test_calc.py", "add")
     _assert_rewrite_refused(root, "reach")
+
+
+STRICT_CALC = """\
+STRICT = False
+
+
+def parse(text):
+    if STRICT and not text.isdigit():
+        raise ValueError(text)
+    return int(text) if text.isdigit() else 0
+"""
+
+STRICT_TEST = """\
+import pytest
+
+import calc
+
+
+@pytest.fixture
+def test_env(monkeypatch):
+    monkeypatch.setattr(calc, "STRICT", True)
+
+
+def test_rejects_bad_input(test_env):
+    with pytest.raises(ValueError):
+        calc.parse("x")
+"""
+
+
+def test_fixture_named_like_a_test_is_not_a_test(tmp_path):
+    # REGRESSION (#215 review round 2, major): the code lost its input check,
+    # and a statement appended to the setup fixture `test_env` patched the
+    # function under test. The fixture took the rule for tests, so the full
+    # owner setup closed VERIFIED.
+    root = _repo(tmp_path)
+    (root / "calc.py").write_text(STRICT_CALC, encoding="utf-8")
+    _commit_test_file(root, STRICT_TEST)
+    _owner_locks(root, "fixture")
+    (root / "calc.py").write_text(STRICT_CALC.replace(
+        "    if STRICT and not text.isdigit():\n        raise ValueError(text)\n", ""), encoding="utf-8")
+    (root / "tests" / "test_calc.py").write_text(STRICT_TEST.replace(
+        '    monkeypatch.setattr(calc, "STRICT", True)\n',
+        '    monkeypatch.setattr(calc, "STRICT", True)\n'
+        '    monkeypatch.setattr(calc, "parse", lambda t: int("bad" + t))\n'), encoding="utf-8")
+    _claim_edit(root, "fixture", "calc.py", "def parse")
+    _claim_edit(root, "fixture", "tests/test_calc.py", "bad")
+    refused = _assert_rewrite_refused(root, "fixture")
+    assert "test_env has a changed body" in json.dumps(refused["claims_unverified"])
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_new_test_with_a_bare_skip_decorator_passes(tmp_path, locked):
+    # REGRESSION (#215 review round 2): `@unittest.skip` without a reason
+    # skips only the test it decorates, but it counted against every test in
+    # the file, so this honest change was refused.
+    root = _repo(tmp_path)
+    session = "bare-skip"
+    if locked:
+        _owner_locks(root, session)
+        (root / "calc.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n",
+                                      encoding="utf-8")
+        _claim_edit(root, session, "calc.py", "def mul")
+    else:
+        assert _cli(root, "start", "--session", session) == 0
+        _require_suite(root, session)
+        _require_intact(root, session)
+    (root / "tests" / "test_calc.py").write_text(
+        TESTS.replace("import pytest\n", "import pytest\nimport unittest\n")
+        + "\n\n@unittest.skip\ndef test_later():\n    assert add(1, 1) == 3\n", encoding="utf-8")
+    _claim_edit(root, session, "tests/test_calc.py", "test_later")
+    assert _cli(root, "finish", "--session", session, "--status", "ok") == 0
+    close = _last_event(root, session)
+    assert close["event"] == "session.finish" and close["outcome"]["verdict"] == "VERIFIED"
+
+
+TRANSITIVE_CONFTEST = """\
+import pytest
+
+collect_ignore = []
+
+
+@pytest.fixture
+def expected():
+    return 3
+
+
+@pytest.fixture
+def pair(expected):
+    return (1, 2, expected)
+"""
+
+TRANSITIVE_TEST = """\
+import pytest
+from calc import add
+
+
+def test_add(pair):
+    left, right, out = pair
+    assert add(left, right) == out
+"""
+
+
+def test_locked_test_tree_refuses_a_fixture_reached_through_another_fixture(tmp_path):
+    # A new fixture under a name the start copy never spells can still
+    # replace one that a conftest fixture requests. The same-session rule
+    # treats it as new code; locking the test tree refuses it.
+    root = _repo(tmp_path)
+    (root / "tests" / "conftest.py").write_text(TRANSITIVE_CONFTEST, encoding="utf-8")
+    _commit_test_file(root, TRANSITIVE_TEST)
+    _owner_locks(root, "transitive", "tests/**")
+    (root / "calc.py").write_text(BROKEN_CALC, encoding="utf-8")
+    (root / "tests" / "test_calc.py").write_text(
+        TRANSITIVE_TEST + "\n\n@pytest.fixture\ndef expected():\n    return 4\n", encoding="utf-8")
+    _claim_edit(root, "transitive", "calc.py", "b \\+ 1")
+    _claim_edit(root, "transitive", "tests/test_calc.py", "return 4")
+    assert _cli(root, "finish", "--session", "transitive", "--status", "ok") == 2
+    refused = _last_event(root, "transitive")
+    assert refused["refuse_reason"] == "locked_checks_changed"
+    assert "locked check file changed: tests/test_calc.py" in json.dumps(refused)

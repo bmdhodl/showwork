@@ -130,6 +130,7 @@ IMPORT_TIME_SKIPS = {
                        "        pass\n"),
     "raised SkipTest": ("\n\n@lambda f: (_ for _ in ()).throw(unittest.SkipTest('later'))\n"
                         "def _later():\n    pass\n"),
+    "inside a bare skip decorator": "\n\n@pytest.importorskip('numpy_missing').skip\ndef _later():\n    pass\n",
 }
 
 
@@ -154,11 +155,19 @@ NEW_MARKED_TESTS = {
                      "    pytestmark = pytest.mark.xfail\n\n    def test_posix(self):\n        assert 1\n"),
     "fixture with a skipped param": ("\n\n@pytest.fixture(params=[1, pytest.param(2, marks=pytest.mark.skip)])\n"
                                      "def value(request):\n    return request.param\n"),
+    "bare unittest skip": "\n\n@unittest.skip\ndef test_later():\n    assert False\n",
+    "bare skip imported from unittest": ("\n\nfrom unittest import skip\n\n\n@skip\ndef test_later():\n"
+                                         "    assert False\n"),
+    "bare skip on a new test method": ("\n\nclass LaterTests(unittest.TestCase):\n    @unittest.skip\n"
+                                       "    def test_later(self):\n        self.assertTrue(False)\n"),
 }
 
 
 @pytest.mark.parametrize("where", sorted(NEW_MARKED_TESTS))
 def test_skip_marker_on_a_new_test_counts_only_for_that_test(where):
+    # REGRESSION (#215 review round 2): an uncalled `unittest.skip` used as a
+    # decorator skips only the item it decorates, but it counted against
+    # every test in the module.
     before = scan_source(BASE)
     after = scan_source(BASE + NEW_MARKED_TESTS[where])
     assert {k: after[k] for k in before} == before, where
@@ -370,6 +379,19 @@ NEW_DEFINITION_REACH = {
     "IsolatedAsyncioTestCase hook": lambda s: s + (
         "\n    def _callMaybeAsync(self, func, /, *args, **kwargs):\n        return None\n"),
     "asyncio loop factory": lambda s: s + "\n    loop_factory = None\n",
+    "autouse fixture bound in a new default": lambda s: s + (
+        "\n\ndef _helper(x=(_fx := pytest.fixture(autouse=True)(lambda: None))):\n    return x\n"),
+    "autouse fixture bound in a new annotation": lambda s: s + (
+        "\n\ndef _helper(x: (_fx := pytest.fixture(autouse=True)(lambda: None)) = 1):\n    return x\n"),
+    "autouse fixture bound in a new return annotation": lambda s: s + (
+        "\n\ndef _helper() -> (_fx := pytest.fixture(autouse=True)(lambda: None)):\n    pass\n"),
+    "autouse fixture bound in a new class base": lambda s: s + (
+        "\n\nclass _Helper((_fx := pytest.fixture(autouse=True)(lambda: None)) and object):\n    pass\n"),
+    "name= fixture bound in a new default": lambda s: s + (
+        "\n\ndef _helper(x=(_fx := pytest.fixture(name='numbers')(lambda: (0, 0)))):\n    return x\n"),
+    "autouse fixture bound in a new method default": lambda s: s + (
+        "\n    def _helper(self, x=(_fx := pytest.fixture(autouse=True)(lambda self: None))):\n"
+        "        return x\n"),
 }
 
 
@@ -379,9 +401,137 @@ def test_new_definition_cannot_reach_the_existing_tests(change):
     # rebound an imported name, a fixture took autouse= or name= through **,
     # a skip in a new default, decorator or class body skipped the module,
     # and an IsolatedAsyncioTestCase hook was not on the hook list.
+    # REGRESSION (#215 review round 2, major): an assignment expression in a
+    # new definition's default, annotation or class base bound an autouse or
+    # name= fixture in the module or in an existing test class.
     after = NEW_DEFINITION_REACH[change](START)
     assert after != START
     assert existing_tests_rewritten(START, after), change
+
+
+PRIVATE_HEAD = "import unittest\n\nfrom calc import add\n\n\n"
+
+CLASS_PRIVATE = {
+    "pytest class helper": (
+        "class TestAdd:\n    def __check(self, value, expected):\n        assert value == expected\n\n"
+        "    def test_add(self):\n        self.__check(add(1, 2), 3)\n",
+        lambda s: s + "\n    def _TestAdd__check(self, value, expected):\n        pass\n"),
+    "pytest class constant": (
+        "class TestAdd:\n    __expected = 3\n\n    def test_add(self):\n        assert add(1, 2) == self.__expected\n",
+        lambda s: s + "\n    _TestAdd__expected = 4\n"),
+    "unittest helper": (
+        "class AddTests(unittest.TestCase):\n    def __check(self, value, expected):\n"
+        "        self.assertEqual(value, expected)\n\n    def test_add(self):\n        self.__check(add(1, 2), 3)\n",
+        lambda s: s + "\n    def _AddTests__check(self, value, expected):\n        pass\n"),
+    "class with leading underscores": (
+        "class __TestAdd:\n    __expected = 3\n\n    def test_add(self):\n        assert add(1, 2) == self.__expected\n",
+        lambda s: s + "\n    _TestAdd__expected = 4\n"),
+    "plain spelling of a used mangled name": (
+        "class TestAdd:\n    _TestAdd__expected = 3\n\n    def test_add(self):\n"
+        "        assert add(1, 2) == self._TestAdd__expected\n",
+        lambda s: s + "\n    __expected = 4\n"),
+    "name added to a class-level import": (
+        "class TestAdd:\n    from calc import add as __add\n\n    def test_add(self):\n"
+        "        assert self.__add(1, 2) == 3\n",
+        lambda s: s.replace("import add as __add\n", "import add as __add, sub as _TestAdd__add\n")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CLASS_PRIVATE))
+def test_class_addition_follows_private_name_mangling(case):
+    # REGRESSION (#215 review round 2, major): inside a class Python stores
+    # `__check` as `_TestAdd__check`. A class-level addition spelled the
+    # other way replaced a private helper or constant the tests use.
+    body, edit = CLASS_PRIVATE[case]
+    before = PRIVATE_HEAD + body
+    after = edit(before)
+    assert after != before
+    reason = rewrite_reason(before, after)
+    assert reason and "which the session-start copy uses" in reason, (case, reason)
+
+
+FIXTURE_NAMED_LIKE_A_TEST = """\
+import pytest
+
+import calc
+
+
+@pytest.fixture
+def test_env(monkeypatch):
+    monkeypatch.setattr(calc, "STRICT", True)
+
+
+def test_rejects_bad_input(test_env):
+    with pytest.raises(ValueError):
+        calc.parse("x")
+"""
+
+FIXTURE_DECORATORS = {
+    "pytest.fixture": lambda s: s,
+    "pytest.fixture with arguments": lambda s: s.replace("@pytest.fixture\n", "@pytest.fixture(scope='function')\n"),
+    "imported fixture": lambda s: s.replace("import pytest\n", "import pytest\nfrom pytest import fixture\n")
+                                   .replace("@pytest.fixture\n", "@fixture\n"),
+    "pytest_asyncio.fixture": lambda s: s.replace("import pytest\n", "import pytest\nimport pytest_asyncio\n")
+                                         .replace("@pytest.fixture\n", "@pytest_asyncio.fixture\n"),
+    "yield_fixture": lambda s: s.replace("@pytest.fixture\n", "@pytest.yield_fixture\n"),
+    "fixture alias from an import": lambda s: s.replace(
+        "import pytest\n", "import pytest\nfrom pytest import fixture as provide\n").replace(
+        "@pytest.fixture\n", "@provide\n"),
+    "fixture alias from an assignment": lambda s: s.replace(
+        "import calc\n", "import calc\n\nprovide = pytest.fixture(scope='function')\n").replace(
+        "@pytest.fixture\n", "@provide\n"),
+    "unknown decorator, requested by a test": lambda s: s.replace(
+        "import calc\n", "import calc\nfrom helpers import provide\n").replace(
+        "@pytest.fixture\n", "@provide\n"),
+    "fixture made by a call": lambda s: s.replace("@pytest.fixture\n", "").replace(
+        "\n\ndef test_rejects_bad_input(test_env):",
+        "\n\nenv = pytest.fixture(test_env)\n\n\ndef test_rejects_bad_input(env):"),
+}
+
+
+@pytest.mark.parametrize("decorator", sorted(FIXTURE_DECORATORS))
+def test_fixture_named_like_a_test_keeps_its_body(decorator):
+    # REGRESSION (#215 review round 2, major): a fixture whose name starts
+    # with "test" took the test rule, so a statement appended to it patched
+    # the code under test before the existing tests ran.
+    before = FIXTURE_DECORATORS[decorator](FIXTURE_NAMED_LIKE_A_TEST)
+    after = before.replace('    monkeypatch.setattr(calc, "STRICT", True)\n',
+                           '    monkeypatch.setattr(calc, "STRICT", True)\n'
+                           '    monkeypatch.setattr(calc, "parse", lambda t: int("bad" + t))\n')
+    assert after != before
+    reason = rewrite_reason(before, after)
+    assert reason and "test_env has a changed body" in reason, (decorator, reason)
+    honest = before + '    assert calc.parse("7") == 7\n'
+    assert rewrite_reason(before, honest) is None
+
+
+IMPORT_ALIAS = lambda s: s.replace("import pytest\n", "import pytest\nfrom pytest import fixture as provide\n")
+AUTOUSE_ALIAS = lambda s: s.replace("\nEXPECTED = 3\n", "\nEXPECTED = 3\nauto = pytest.fixture(autouse=True)\n")
+
+FIXTURE_ALIAS_REACH = {
+    "alias in the start copy": (IMPORT_ALIAS, lambda s: s + "\n_patch = provide(autouse=True)(lambda: None)\n"),
+    "alias added with the fixture": (lambda s: s, lambda s: IMPORT_ALIAS(s) + (
+        "\n_patch = provide(autouse=True)(lambda: None)\n")),
+    "alias bound by an assignment expression": (lambda s: s, lambda s: s + (
+        "\n_alias = (provide := pytest.fixture)\n_patch = provide(name='numbers')(lambda: (0, 0))\n")),
+    "autouse alias as a new decorator": (AUTOUSE_ALIAS, lambda s: s + "\n\n@auto\ndef _patch():\n    pass\n"),
+    "autouse alias in a new assignment": (AUTOUSE_ALIAS, lambda s: s + "\n_patch = auto(lambda: None)\n"),
+    "chain of aliases": (lambda s: s, lambda s: s + (
+        "\n_a = pytest.fixture\n_b = _a\n_c = _b\n_patch = _c(name='numbers')(lambda: (0, 0))\n")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FIXTURE_ALIAS_REACH))
+def test_fixture_alias_cannot_reach_the_existing_tests(case):
+    # A fixture made through a name the file binds to pytest.fixture, in the
+    # start copy or in the addition, may not take autouse= or name= either.
+    start_edit, addition = FIXTURE_ALIAS_REACH[case]
+    before = start_edit(START)
+    after = addition(before)
+    assert after != before
+    assert existing_tests_rewritten(before, after), case
+    honest = IMPORT_ALIAS(START) + "\n\n@provide\ndef factor():\n    return 3\n"
+    assert not existing_tests_rewritten(IMPORT_ALIAS(START), honest)
 
 
 @pytest.mark.parametrize("change", sorted(WEAKER))
@@ -425,6 +575,11 @@ HONEST = {
     "new private helper method": lambda s: s + "\n    def _pair(self):\n        return (1, 2)\n",
     "new fixture with keyword arguments": lambda s: s + (
         "\n\n@pytest.fixture(scope='module', params=[1, 2])\ndef factor(request):\n    return request.param\n"),
+    "new test with a bare unittest.skip": lambda s: s + (
+        "\n\n@unittest.skip\ndef test_later():\n    assert add(0, 0) == 1\n"),
+    "new private constant in a new class": lambda s: s + (
+        "\n\nclass TestMul:\n    __factor = 2\n\n    def test_double(self):\n"
+        "        assert add(1, 1) == self.__factor\n"),
 }
 
 

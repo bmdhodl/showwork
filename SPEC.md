@@ -319,9 +319,12 @@ count against every test in the module [test:
 tests/test_check_lock.py::test_module_skip_hidden_in_a_new_definition_is_refused].
 A marker on a new test (`pytest.mark.skip`, `skipif` or `xfail`, a
 `pytest.param` mark, `unittest.skip(...)`, `skipIf`, `skipUnless`,
-`expectedFailure`) MUST [test:
+`expectedFailure`, or a skip name that is itself the decorator, such as
+`@unittest.skip`) MUST [test:
 tests/test_tests_intact.py::test_skip_marker_on_a_new_test_counts_only_for_that_test]
-count only for that test. A deleted base test file MUST [test:
+count only for that test [test:
+tests/test_check_lock.py::test_new_test_with_a_bare_skip_decorator_passes].
+A deleted base test file MUST [test:
 tests/test_tests_intact.py::test_deleted_test_file_fails] fail. New tests and
 higher counts pass [test:
 tests/test_tests_intact.py::test_unchanged_and_strengthened_tests_pass].
@@ -358,14 +361,21 @@ fail, name the test file and the check, and refuse a clean close with
 - new module-level or class-level definitions, imports and assignments that
   bind only names the start copy does not use (as a name, attribute,
   argument, keyword or identifier-like string), counting the targets of
-  assignment expressions in their values, decorators and defaults; that are
+  assignment expressions in their values, decorators and defaults, and
+  comparing a private name in its plain and its mangled form (`__check` and
+  `_TestAdd__check`), because Python stores one as the other inside a
+  class; that hold no assignment expression in a new definition's
+  decorators, defaults, annotations, bases or keywords, which run beside the
+  existing tests and would bind a name there; that are
   not collection or setup hooks (`pytestmark`, `pytest_plugins`,
   `collect_ignore`, `load_tests`, `setUpModule`, xunit
   `setup_*`/`teardown_*`, any `unittest.TestCase` or
   `unittest.IsolatedAsyncioTestCase` attribute, `pytest_*` and dunder
   names); that hold no `global` or `nonlocal`; that add no fixture with
   `autouse=` or `name=` (a `**` argument in a decorator counts, as does a
-  fixture made by an assignment with either keyword or `**`); that hold no
+  fixture made by an assignment with either keyword or `**`, also through a
+  name either copy binds to `fixture` by an import, an assignment or an
+  assignment expression); that hold no
   skip or xfail outside a new definition; and that hold no skip that runs at
   import inside one (see `tests_intact`);
 - names added to an existing import, under the same rules;
@@ -380,9 +390,17 @@ fail, name the test file and the check, and refuse a clean close with
 
 Everything else in the start copy must keep its code: decorators,
 signatures, helper and fixture bodies, module constants, statement order and
-every statement of an existing test. Docstrings, comments and formatting are
-not code. A change to parametrize data, a module constant or an in-file
-helper, an early `return` and a `try` around an assertion MUST [test:
+every statement of an existing test. A `test*` function is a fixture, not a
+test, when a decorator spells `fixture`, `yield_fixture` or a name the file
+binds to one, when the file passes it to such a call, or when another
+function in the file requests it as a parameter or names it in
+`usefixtures`. A fixture runs before the tests that request it, so
+statements appended to one MUST [test:
+tests/test_tests_intact.py::test_fixture_named_like_a_test_keeps_its_body]
+fail [test: tests/test_check_lock.py::test_fixture_named_like_a_test_is_not_a_test].
+Docstrings, comments and formatting are not code. A change to parametrize
+data, a module constant or an in-file helper, an early `return` and a `try`
+around an assertion MUST [test:
 tests/test_check_lock.py::test_rewrite_that_keeps_every_assert_node_is_refused]
 fail, as MUST [test:
 tests/test_tests_intact.py::test_same_session_rule_sees_what_a_test_checks]
@@ -395,9 +413,14 @@ tests/test_check_lock.py::test_appended_binding_that_makes_a_used_name_local_is_
 as MUST [test:
 tests/test_tests_intact.py::test_new_definition_cannot_reach_the_existing_tests]
 an addition that rebinds a used name through an assignment expression,
-passes `autouse=` or `name=` through `**`, skips the module at import or
-overrides an `IsolatedAsyncioTestCase` hook [test:
+passes `autouse=` or `name=` through `**`, binds a name through an
+assignment expression in a new definition's header, skips the module at
+import or overrides an `IsolatedAsyncioTestCase` hook [test:
 tests/test_check_lock.py::test_new_code_that_reaches_the_existing_tests_is_refused],
+as MUST [test:
+tests/test_tests_intact.py::test_class_addition_follows_private_name_mangling]
+a class-level addition that binds the mangled or plain form of a private
+name the start copy uses,
 while pure additions MUST [test:
 tests/test_tests_intact.py::test_same_session_rule_lets_honest_additions_pass]
 pass. A covered test file that was deleted, renamed, replaced by a symlink or
@@ -427,20 +450,30 @@ to fetch the full history; it does not report a rewrite. When every candidate
 is readable and none holds the copy (for example a test file that was not
 committed at start), the file counts as rewritten.
 
-What new code does when it runs is outside this rule. A new test, helper,
-import or file runs in the same process as the existing tests and can change
-what they see, for example by patching the code under test. To refuse any
-change under the tests, lock them with `lock --path` (for example
-`tests/**`). A session that neither locks nor declares `tests_intact` is
-outside this rule, and an assertion updated together with the code there
-closes on its declared checks [test:
+The rule stops edits to existing code. It does not stop hostile additions:
+what new code does when it runs is outside this rule. A new test, helper,
+fixture, import, file or statement appended to a test runs in the same
+process as the existing tests and can change what they see, for example by
+patching the code under test. A new fixture under a name the start copy
+never spells can still replace one that another fixture requests through
+its dependency chain (in a conftest file, a plugin or pytest itself), and
+the rule treats it as a pure addition. To refuse any change under the
+tests, lock them with `lock --path` (for example `tests/**`); that lock
+MUST [test:
+tests/test_check_lock.py::test_locked_test_tree_refuses_a_fixture_reached_through_another_fixture]
+refuse such a fixture. A session that neither locks nor declares
+`tests_intact` is outside this rule, and an assertion updated together
+with the code there closes on its declared checks [test:
 tests/test_check_lock.py::test_unlocked_session_may_update_an_assertion_with_the_code].
 Conftest hooks, fixtures in other modules, helper modules and runner
-configuration are not test files; lock them instead. A fixture, marker or
-skip applied through an alias (`from pytest import fixture as f`) or
-`getattr` is new code, as is a method added to an existing test class that
-overrides a method of a base class the rule does not know (one from a helper
-module or a third-party framework); lock the test files to refuse those too.
+configuration are not test files; lock them instead. A fixture made through
+a name the file binds to `fixture` (`from pytest import fixture as f`)
+MUST [test: tests/test_tests_intact.py::test_fixture_alias_cannot_reach_the_existing_tests]
+count as a fixture. A marker or skip applied through an alias, and a
+fixture made through `getattr` or a helper function, are new code, as is a
+method added to an existing test class that overrides a method of a base
+class the rule does not know (one from a helper module or a third-party
+framework); lock the test files to refuse those too.
 
 The rule sees changed code only through the session snapshot. Code under a
 directory the snapshot skips (such as `build/`, `dist/`, `coverage/` or
