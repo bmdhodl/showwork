@@ -875,17 +875,27 @@ tests/test_contract_binding.py::test_session_started_before_init_closes_on_its_o
 close on its own requirements.
 
 Without a base, no commit holds a contract when Git finds no repository at
-the project, or when `HEAD` is an unborn branch (a branch with no commit yet);
-the working copy then binds. When the project has a `.git` that Git does not
+the project, or when `HEAD` is an unborn branch: `HEAD` names a ref under
+`refs/heads/` directly, and no ref of that name exists, regular or symbolic.
+The working copy then binds. When the project has a `.git` that Git does not
 read as the project's repository, `start` MUST [test:
 tests/test_contract_binding.py::test_subdirectory_project_in_an_unreadable_repository_fails_closed]
 bind nothing, and verification fails the check. The same MUST [test:
 tests/test_contract_binding.py::test_head_that_git_cannot_read_fails_closed] hold when
 `HEAD` names no commit and is not an unborn branch, for example when `HEAD`
-or its branch ref is damaged. Both MUST [test:
+or its branch ref is damaged, when `HEAD` names a tag, or when its branch ref
+is a symbolic ref that names no commit. Git before 2.39 cannot read only one
+step of a symbolic ref; with it, showwork reads `HEAD` from its file and MUST
+[test:
+tests/test_contract_binding.py::test_unborn_check_on_git_without_no_recurse_fails_closed]
+apply the same rule. Both MUST [test:
 tests/test_contract_binding.py::test_unreadable_head_with_the_contract_removed_fails_closed]
 hold when the working copy has no contract, because the commit that cannot
-be read may hold one. Any other Git read that fails also fails the check.
+be read may hold one. When the project has a `.git` and Git is not on `PATH`,
+`start` and verification MUST [test:
+tests/test_contract_binding.py::test_missing_git_fails_closed_and_says_so]
+fail the same way and say in the message that Git is not on `PATH`. Any
+other Git read that fails also fails the check.
 Git reads ignore replace refs. The rows have type `default_contract`; they
 are synthetic, never satisfy minimum proof, and a `--base` excuses none of
 them. A refused close MUST [test:
@@ -936,6 +946,19 @@ MUST [test:
 tests/test_contract_binding.py::test_npm_through_a_junction_in_the_project_cannot_fake_a_pass]
 not replace it either.
 
+On Windows, a program named without a directory starts from the current
+directory before `PATH`. CreateProcess does this, and so does `cmd.exe`,
+which npm uses to run its scripts. The CLI therefore sets
+`NoDefaultCurrentDirectoryInExePath` for its own process before any other
+step, and every command it starts inherits it. A `git.exe` in the project
+root MUST [test:
+tests/test_contract_binding.py::test_git_in_the_project_root_never_runs]
+never run in place of Git, and a program file in the project root MUST [test:
+tests/test_contract_binding.py::test_program_in_the_project_root_cannot_replace_one_an_npm_script_runs]
+not replace a program that a test script starts through `cmd.exe`, such as
+`node` in an npm script. A test command that starts a program in the project
+root by its bare name must name its path instead.
+
 Only the session's `tests` requirement chooses the runner's arguments. `require`
 and `claim` MUST [test:
 tests/test_contract_binding.py::test_runner_cannot_run_another_program_for_a_requirement]
@@ -952,7 +975,9 @@ changes what a local close runs. A gate with the pull request's base revision
 refuses that session. A contract that no commit
 holds yet, such as one added in the same pull request, binds as written:
 review it when it is first committed. The contract decides which command
-runs; it does not judge whether the suite covers the request.
+runs; it does not judge whether the suite covers the request. The runner
+decides how the test command's own program is found; a tool that the
+command starts can still find other programs in its own way.
 
 ## Verdict algebra
 

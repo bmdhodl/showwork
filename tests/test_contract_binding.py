@@ -16,6 +16,15 @@ A second review found two more:
 - a ``HEAD`` that Git could not read counted as "no commit", so the working
   copy of the contract bound the session.
 
+A third review found more:
+
+- on Windows, a ``git.exe`` in the project root ran in place of Git, and
+  ``cmd.exe`` inside an npm script ran a ``node.cmd`` from the project root,
+  because Windows looks in the current directory before ``PATH``;
+- a ``HEAD`` that names a tag, or a branch ref that is a dangling symbolic
+  ref, counted as an unborn branch;
+- with no Git on ``PATH``, the refusal named a Windows error, not Git.
+
 Each REGRESSION test below failed before its fix. The other tests pin
 behavior that SPEC.md documents.
 """
@@ -31,12 +40,17 @@ from pathlib import Path
 
 import pytest
 
+import showwork.contract as contract_module
 from showwork.cli import main
 from showwork.contract import CONTRACT_REL, DEFAULT_REQUIREMENT_ID, RUNNER_REL
 from showwork.ledger import load_all_events, record_event
 
 SESSION = "s"
 WEAK = ["python", "-m", "pytest", "tests", "--co", "-q"]
+# Windows looks for a program in the current directory before PATH unless
+# this variable is set. Each Windows test below starts without it, the
+# Windows default.
+CWD_SEARCH_OFF = "NoDefaultCurrentDirectoryInExePath"
 
 
 def _cli(root, *args):
@@ -250,20 +264,28 @@ def _declare_notes(root: Path) -> None:
 
 
 def _damage_head(root: Path, damage: str) -> None:
+    head = root / ".git" / "HEAD"
+    branch = root / ".git" / "refs" / "heads" / "main"
     if damage == "garbage-head":
-        (root / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+        head.write_text("garbage\n", encoding="utf-8")
     elif damage == "broken-branch-ref":
-        (root / ".git" / "refs" / "heads" / "main").write_text("garbage\n", encoding="utf-8")
+        branch.write_text("garbage\n", encoding="utf-8")
+    elif damage == "head-names-a-tag":
+        head.write_text("ref: refs/tags/nope\n", encoding="utf-8")
+    elif damage == "dangling-branch-symref":
+        branch.write_text("ref: refs/heads/nothing\n", encoding="utf-8")
     else:  # missing-commit
-        (root / ".git" / "refs" / "heads" / "main").write_text("0" * 40 + "\n",
-                                                               encoding="utf-8")
+        branch.write_text("0" * 40 + "\n", encoding="utf-8")
 
 
-@pytest.mark.parametrize("damage", ["garbage-head", "broken-branch-ref", "missing-commit"])
+@pytest.mark.parametrize("damage", ["garbage-head", "broken-branch-ref", "missing-commit",
+                                    "head-names-a-tag", "dangling-branch-symref"])
 def test_head_that_git_cannot_read_fails_closed(tmp_path, capsys, damage):
     # REGRESSION (minor): every failed HEAD probe counted as "no commit", so
     # with HEAD damaged the weakened working copy bound the session and a
-    # failing suite closed with Outcome VERIFIED.
+    # failing suite closed with Outcome VERIFIED. A third review found that a
+    # HEAD naming a tag, or a branch ref that is a dangling symbolic ref,
+    # still counted as an unborn branch.
     root = _repo(tmp_path / "repo")
     _init(root, commit=True)
     _write_contract(root, WEAK)
@@ -319,6 +341,68 @@ def test_subdirectory_project_in_an_unreadable_repository_fails_closed(tmp_path,
     code, output = _finish(root, capsys)
     assert code == 2
     assert "Outcome: VERIFIED" not in output
+    assert _refuse_reason(root) == "default_contract_mismatch"
+
+
+def _git_without_no_recurse(monkeypatch) -> None:
+    """Act as Git before 2.39, which rejects symbolic-ref --no-recurse."""
+    real = contract_module._git
+
+    def old_git(root: Path, *args: str) -> subprocess.CompletedProcess:
+        if "--no-recurse" in args:
+            return subprocess.CompletedProcess(
+                args, 129, b"", b"error: unknown option 'no-recurse'\n")
+        return real(root, *args)
+
+    monkeypatch.setattr(contract_module, "_git", old_git)
+
+
+@pytest.mark.parametrize("damage", ["head-names-a-tag", "dangling-branch-symref"])
+def test_unborn_check_on_git_without_no_recurse_fails_closed(tmp_path, monkeypatch,
+                                                             capsys, damage):
+    # REGRESSION (minor): Git before 2.39 follows a chain of symbolic refs to
+    # its end, so a dangling branch symref looked like an unborn branch. Those
+    # versions keep HEAD only in its file, and the check reads it there.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    _write_contract(root, WEAK)
+    _damage_head(root, damage)
+    _git_without_no_recurse(monkeypatch)
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 2
+    assert "cannot read HEAD" in capsys.readouterr().err
+
+
+def test_unborn_branch_on_git_without_no_recurse_binds_the_working_copy(tmp_path,
+                                                                        monkeypatch):
+    # Control: on those Git versions a real unborn branch still binds.
+    root = tmp_path / "repo"
+    _write(root / "pytest.ini", "[pytest]\n")
+    _write(root / "tests" / "test_add.py", "def test_add():\n    assert 1 + 1 == 2\n")
+    _git(root, "init", "-q")
+    _init(root, commit=False)
+    _git_without_no_recurse(monkeypatch)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    assert _requirement_argv(root) == ["python", RUNNER_REL, "python", "-m", "pytest", "tests"]
+
+
+def test_missing_git_fails_closed_and_says_so(tmp_path, monkeypatch, capsys):
+    # REGRESSION (minor): with a .git and no Git on PATH, the refusal showed
+    # only the operating system's "file not found" error. It still fails
+    # closed, because the commit that cannot be read may hold a contract, but
+    # it now names the missing Git.
+    root = _repo(tmp_path / "repo", failing=False)
+    empty = tmp_path / "no-programs"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 2
+    assert "Git is not on PATH" in capsys.readouterr().err
+    _declare_notes(root)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert "Git is not on PATH" in output
     assert _refuse_reason(root) == "default_contract_mismatch"
 
 
@@ -630,6 +714,73 @@ def test_npm_cmd_in_the_project_root_cannot_fake_a_pass(tmp_path, monkeypatch, c
     assert _cli(root, "init") == 0
     assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
     (root / "npm.cmd").write_text("@exit /b 0\r\n", encoding="utf-8")
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows looks for programs in the current directory")
+def test_git_in_the_project_root_never_runs(tmp_path, monkeypatch, capsys):
+    # REGRESSION (major): showwork ran a bare "git", and Windows looks in the
+    # current directory, the project root, before PATH. A git.exe there could
+    # say that no commit holds the contract, and a weakened contract then
+    # bound the session. The git.exe here is a copy of a system program that
+    # is not Git, so any Git call that reaches it fails the close.
+    stand_in = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "whoami.exe"
+    if not stand_in.is_file():
+        pytest.skip("no whoami.exe to stand in for git.exe")
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    _git(root, "checkout", "-q", "-b", "topic")
+    shutil.copyfile(stand_in, root / "git.exe")
+    monkeypatch.delenv(CWD_SEARCH_OFF, raising=False)
+    monkeypatch.chdir(root)
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0, \
+        capsys.readouterr().err
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    assert "Outcome: VERIFIED" in output
+    # The test's own Git calls run from outside the project.
+    monkeypatch.chdir(tmp_path)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "receipt, with a git.exe in the root")
+    monkeypatch.chdir(root)
+    monkeypatch.delenv(CWD_SEARCH_OFF, raising=False)
+    code, result = _gate(root, capsys, "--base", "main")
+    assert code == 0, result
+
+
+def _real_npm() -> bool:
+    return bool(shutil.which("npm") and shutil.which("node"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe looks for programs in the current directory")
+@pytest.mark.parametrize("npm", ["batch-npm", "real-npm"])
+def test_program_in_the_project_root_cannot_replace_one_an_npm_script_runs(
+        tmp_path, monkeypatch, capsys, npm):
+    # REGRESSION (major): the runner finds npm outside the project, but npm
+    # runs the test script through cmd.exe, and cmd.exe looks in the current
+    # directory, the project root, before PATH. A new node.cmd in the root
+    # replaced node, and a failing npm suite closed with Outcome VERIFIED.
+    # "batch-npm" is an npm.cmd outside the project that runs node the same
+    # way, so the test needs no Node.js; its node exits 1.
+    root = tmp_path / "repo"
+    _write(root / "package.json", json.dumps({"name": "demo", "scripts": {"test": "node test.js"}}))
+    _write(root / "test.js", "process.exit(1)\n")
+    if npm == "batch-npm":
+        outside = tmp_path / "bin"
+        _write(outside / "npm.cmd", "@node test.js\r\n")
+        _fake_tool(outside, "node", 1)
+        monkeypatch.setenv("PATH", str(outside) + os.pathsep + os.environ.get("PATH", ""))
+    elif not _real_npm():
+        pytest.skip("npm and node are not on PATH")
+    monkeypatch.delenv(CWD_SEARCH_OFF, raising=False)
+    assert _cli(root, "init") == 0
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    (root / "node.cmd").write_text("@exit /b 0\r\n", encoding="utf-8")
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "helper",
+                "--type", "file_exists", "--path", "node.cmd") == 0
     code, output = _finish(root, capsys)
     assert code == 2
     assert "Outcome: VERIFIED" not in output

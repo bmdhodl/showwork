@@ -26,7 +26,7 @@ import os
 import re
 import shutil
 import subprocess
-from .process import run_process
+from .process import never_search_current_directory, run_process
 from . import __version__
 import sys
 from pathlib import Path
@@ -396,6 +396,9 @@ def _host_session() -> str | None:
     return os.environ.get(HOST_SESSION_ENV, "").strip() or None
 
 def main(argv: list[str] | None = None) -> int:
+    # showwork runs in the project root: never let Windows start git, or a
+    # program that a test script names, from there.
+    never_search_current_directory()
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(prog="showwork",
                                  description="falsifiable claims + deterministic verification for AI agents")

@@ -11,6 +11,24 @@ import signal
 import subprocess
 import tempfile
 
+# Windows looks for a program in the current directory before PATH unless
+# this variable is set in the environment.
+NO_CURRENT_DIRECTORY_SEARCH = "NoDefaultCurrentDirectoryInExePath"
+
+
+def never_search_current_directory() -> None:
+    """On Windows, stop the search for programs in the current directory.
+
+    Windows starts a program named without a directory from the current
+    directory before it searches PATH: CreateProcess does it for ``git``, and
+    ``cmd.exe`` does it for each program that an npm script names. showwork
+    runs in the project root, so a ``git.exe`` or ``node.cmd`` there replaced
+    the real program. The variable turns that search off for this process and
+    for every command it starts, because each child inherits it.
+    """
+    if os.name == "nt":
+        os.environ[NO_CURRENT_DIRECTORY_SEARCH] = "1"
+
 
 def _kill_tree(proc: subprocess.Popen) -> None:
     if os.name == "nt":

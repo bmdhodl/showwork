@@ -43,6 +43,10 @@ RUNNER_ONLY_BOUND = (
     f"(its '{DEFAULT_REQUIREMENT_ID}' requirement); give other checks their own script"
 )
 CONTRACT_ROW = "default test contract"
+GIT_MISSING = (
+    "Git is not on PATH, so showwork cannot read the committed contract; "
+    "install Git or add it to PATH"
+)
 NO_COMMAND_NOTE = (
     "no obvious test command (looked for pytest, npm test, go test, cargo test); "
     "no default contract written"
@@ -336,11 +340,18 @@ class BoundContract:
     committed: bool
 
 
+class GitMissing(OSError):
+    """Git is not on PATH, so no committed contract can be read."""
+
+
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     # Replace refs live under .git, and no fresh clone fetches them. Never let
     # one stand in for the committed contract.
-    return subprocess.run(["git", "--no-replace-objects", "--literal-pathspecs",
-                           "-C", str(root), *args], capture_output=True, timeout=15)
+    try:
+        return subprocess.run(["git", "--no-replace-objects", "--literal-pathspecs",
+                               "-C", str(root), *args], capture_output=True, timeout=15)
+    except FileNotFoundError as exc:
+        raise GitMissing(GIT_MISSING) from exc
 
 
 def _git_marker(root: Path) -> Path | None:
@@ -351,19 +362,47 @@ def _git_marker(root: Path) -> Path | None:
     return None
 
 
+def _head_target(root: Path) -> str | None:
+    """The ref that HEAD names directly, or None when HEAD is not symbolic.
+
+    A plain symbolic-ref follows a chain of symbolic refs to its end, so a
+    branch ref that is a dangling symbolic ref looked like an unborn branch.
+    Git before 2.39 cannot stop after one step (exit 129 for the unknown
+    option); those versions keep HEAD only in its file, so read it there.
+    """
+    direct = _git(root, "symbolic-ref", "--quiet", "--no-recurse", "HEAD")
+    if direct.returncode == 0:
+        return direct.stdout.decode("utf-8", "replace").strip()
+    if direct.returncode != 129:
+        return None
+    where = _git(root, "rev-parse", "--git-path", "HEAD")
+    if where.returncode:
+        return None
+    head = root / where.stdout.decode("utf-8", "replace").strip()
+    try:
+        text = head.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    return text[len("ref:"):].strip() if text.startswith("ref:") else None
+
+
 def _unborn_branch(root: Path) -> bool:
     """True when HEAD names a branch that has no commit yet.
 
-    Under --quiet, Git reports a broken or dangling branch ref the same way
-    as an unborn one. for-each-ref lists a dangling ref and warns about a
-    broken one; an unborn branch gives neither.
+    HEAD must name a ref under refs/heads/ directly, and no ref of that name
+    may exist. Under --quiet, Git reports a broken or dangling branch ref the
+    same way as an unborn one, so check both kinds: for-each-ref lists a
+    regular ref and warns about a broken one, and symbolic-ref reads a
+    symbolic one even when it dangles. An unborn branch gives none of them.
     """
-    branch = _git(root, "symbolic-ref", "--quiet", "HEAD")
-    if branch.returncode:
+    name = _head_target(root)
+    if not name or not name.startswith("refs/heads/"):
         return False
-    name = branch.stdout.decode("utf-8", "replace").strip()
     listing = _git(root, "for-each-ref", "--format=%(refname)", name)
-    return listing.returncode == 0 and not listing.stdout.strip() and not listing.stderr.strip()
+    if listing.returncode or listing.stdout.strip() or listing.stderr.strip():
+        return False
+    symbolic = _git(root, "symbolic-ref", "--quiet", name)
+    return symbolic.returncode == 1 and not symbolic.stdout.strip()
 
 
 def _other_repository(root: Path, marker: Path) -> str | None:

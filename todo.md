@@ -11,6 +11,9 @@
 - [x] #216 review round 1: the runner never searches a `PATH` entry inside the project, even
   through a link; a `HEAD` that Git cannot read fails the check; SPEC and README name the
   honest sessions that the binding refuses
+- [x] #216 review round 2: on Windows, the CLI turns off the current-directory program search
+  for itself and its commands (`git.exe`, and `node.cmd` under npm's `cmd.exe`); an unborn
+  branch must be a missing ref under `refs/heads/`; a missing Git is named in the refusal
 - [x] Tests cover detection, idempotency, no-overwrite, and fail-then-pass finish
 - [x] PR for #178 (do not merge)
 

@@ -33,6 +33,20 @@ def _clear_verifying_env(monkeypatch):
     monkeypatch.delenv("SHOWWORK_NO_COMMANDS", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _restore_program_search_env():
+    # On Windows, showwork's main() turns off the search for programs in the
+    # current directory for its whole process. Give the next test the
+    # environment that this one started with.
+    name = "NoDefaultCurrentDirectoryInExePath"
+    before = os.environ.get(name)
+    yield
+    if before is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = before
+
+
 @pytest.fixture
 def slow_child_start(tmp_path, monkeypatch):
     """Make every child Python sleep before it runs any code.
