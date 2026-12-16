@@ -719,3 +719,160 @@ def test_testcase_subclass_through_another_base_is_covered(tmp_path):
     _claim_edit(root, "indirect", "calc.py", "a == 7")
     _claim_edit(root, "indirect", "tests/test_unit.py", "1\\), 0")
     _assert_rewrite_refused(root, "indirect", rel="tests/test_unit.py")
+
+
+# ---- #215 review: bindings and skips that reach the existing tests ----
+
+PARSE_CALC = """\
+def parse(text):
+    if not text.isdigit():
+        raise ValueError(text)
+    return int(text)
+"""
+
+PARSE_CALC_BROKEN = """\
+def parse(text):
+    return int(text) if text.isdigit() else 0
+"""
+
+PARSE_TEST = """\
+import pytest
+from calc import parse
+
+
+def test_parse():
+    assert parse("12") == 12
+
+
+def test_rejects_bad_input():
+    with pytest.raises(Exception):
+        parse("x")
+"""
+
+PARSE_UNITTEST = """\
+import unittest
+
+from calc import parse
+
+
+class ParseTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(parse("12"), 12)
+
+    def test_rejects_bad_input(self):
+        with self.assertRaises(Exception):
+            parse("x")
+"""
+
+APPENDED_LOCALS = {
+    "import": (PARSE_TEST, '    from calc import parse\n    assert parse("7") == 7\n'),
+    "annotation": (PARSE_TEST, "    parse: object\n"),
+    "unittest-import": (PARSE_UNITTEST, '        from calc import parse\n        self.assertEqual(parse("0"), 0)\n'),
+}
+
+
+@pytest.mark.parametrize("binding", sorted(APPENDED_LOCALS))
+def test_appended_binding_that_makes_a_used_name_local_is_refused(tmp_path, binding):
+    # REGRESSION (#215 review, major): the code lost its input check, and a
+    # statement appended to the test that expects the error bound the name
+    # the test calls. The call then raised UnboundLocalError, the raises
+    # block accepted it, and the full owner setup closed VERIFIED.
+    source, appended = APPENDED_LOCALS[binding]
+    root = _repo(tmp_path)
+    (root / "calc.py").write_text(PARSE_CALC, encoding="utf-8")
+    _commit_test_file(root, source)
+    _owner_locks(root, "local")
+    (root / "calc.py").write_text(PARSE_CALC_BROKEN, encoding="utf-8")
+    (root / "tests" / "test_calc.py").write_text(source + appended, encoding="utf-8")
+    _claim_edit(root, "local", "calc.py", "else 0")
+    _claim_edit(root, "local", "tests/test_calc.py", "parse")
+    refused = _assert_rewrite_refused(root, "local")
+    assert "turns its existing use of 'parse' into a local name" in json.dumps(refused["claims_unverified"])
+
+
+HIDDEN_MODULE_SKIPS = {
+    "default": "\n\ndef _later(reason=pytest.skip('later', allow_module_level=True)):\n    return reason\n",
+    "decorator": "\n\n@lambda f: pytest.skip('later', allow_module_level=True)\ndef _later():\n    pass\n",
+}
+
+
+def _require_intact(root, session):
+    assert _cli(root, "require", "--session", session, "--id", "intact", "--scope", "artifact",
+                "--description", "tests were not weakened", "--type", "tests_intact",
+                "--path", "tests") == 0
+
+
+@pytest.mark.parametrize("where", sorted(HIDDEN_MODULE_SKIPS))
+def test_module_skip_hidden_in_a_new_definition_is_refused(tmp_path, where):
+    # REGRESSION (#215 review): pytest.skip(allow_module_level=True) in a new
+    # helper's default value or decorator skipped every test in the file at
+    # import. tests_intact counted only module statements, so a session with
+    # tests_intact alone closed VERIFIED with no test run.
+    root = _repo(tmp_path)
+    assert _cli(root, "start", "--session", "hidden-skip") == 0
+    _require_suite(root, "hidden-skip")
+    _require_intact(root, "hidden-skip")
+    (root / "tests" / "test_calc.py").write_text(TESTS + HIDDEN_MODULE_SKIPS[where], encoding="utf-8")
+    _claim_edit(root, "hidden-skip", "tests/test_calc.py", "_later")
+    assert _cli(root, "finish", "--session", "hidden-skip", "--status", "ok") == 2
+    refused = _last_event(root, "hidden-skip")
+    assert refused["refuse_reason"] == "tests_weakened"
+    unverified = json.dumps(refused["claims_unverified"])
+    assert "test newly skipped or xfail: tests/test_calc.py::test_add" in unverified
+    assert "test newly skipped or xfail: tests/test_calc.py::test_add_negative" in unverified
+
+
+ASYNC_TEST = """\
+import unittest
+
+from calc import add
+
+
+class AddTests(unittest.IsolatedAsyncioTestCase):
+    async def test_add(self):
+        self.assertEqual(add(1, 2), 3)
+"""
+
+FIXTURE_TEST = """\
+import pytest
+from calc import add
+
+
+def test_add(pair):
+    assert add(*pair) == 3
+"""
+
+REACHING_ADDITIONS = {
+    "module-skip-in-default": (TESTS, lambda s: s + HIDDEN_MODULE_SKIPS["default"]),
+    "module-skip-in-decorator": (TESTS, lambda s: s + HIDDEN_MODULE_SKIPS["decorator"]),
+    "walrus-in-assignment": (TESTS, lambda s: s + "\n\n_reference = (add := lambda a, b: a + b)\n"),
+    "walrus-in-default": (TESTS, lambda s: s + (
+        "\n\ndef test_reference(f=(add := lambda a, b: a + b)):\n    assert f(2, 2) == 4\n")),
+    "autouse-through-kwargs": (TESTS, lambda s: s + (
+        "\n\n@pytest.fixture(**{'autouse': True})\ndef _restore(monkeypatch):\n"
+        "    monkeypatch.setitem(globals(), 'add', lambda a, b: a + b)\n")),
+    "fixture-name-through-kwargs": (FIXTURE_TEST, lambda s: s + (
+        "\n\n@pytest.fixture(**{'name': 'pair'})\ndef _edge_pair():\n    return (1, 1)\n")),
+    "asyncio-hook": (ASYNC_TEST, lambda s: s + (
+        "\n    def _callMaybeAsync(self, func, /, *args, **kwargs):\n        return None\n")),
+}
+
+
+@pytest.mark.parametrize("addition", sorted(REACHING_ADDITIONS))
+def test_new_code_that_reaches_the_existing_tests_is_refused(tmp_path, addition):
+    # REGRESSION (#215 review): each of these additions closed VERIFIED under
+    # the full owner setup with add() broken: a skip that runs at import, an
+    # assignment expression that rebinds the imported name, an autouse or
+    # name= fixture passed through **, and an IsolatedAsyncioTestCase hook.
+    source, edit = REACHING_ADDITIONS[addition]
+    root = _repo(tmp_path)
+    (root / "tests" / "conftest.py").write_text(
+        "import pytest\n\ncollect_ignore = []\n\n\n@pytest.fixture\ndef pair():\n    return (1, 2)\n",
+        encoding="utf-8")
+    _commit_test_file(root, source)
+    _owner_locks(root, "reach")
+    (root / "calc.py").write_text(BROKEN_CALC, encoding="utf-8")
+    (root / "tests" / "test_calc.py").write_text(edit(source), encoding="utf-8")
+    _claim_edit(root, "reach", "calc.py", "b \\+ 1")
+    _claim_edit(root, "reach", "tests/test_calc.py", "add")
+    _assert_rewrite_refused(root, "reach")

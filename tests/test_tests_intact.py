@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from showwork.checks import validate_check_shape, verify_claim
-from showwork.tests_intact import existing_tests_rewritten, is_test_file, scan_source
+from showwork.tests_intact import existing_tests_rewritten, is_test_file, rewrite_reason, scan_source
 
 BASE = """\
 import pytest
@@ -104,6 +104,10 @@ def test_unchanged_and_strengthened_tests_pass(tmp_path):
     (lambda s: s.replace("def test_raises", "def check_raises"),
      "test deleted: tests/test_mod.py::test_raises"),
     (lambda s: s + "\ndef broken(:\n", "tests/test_mod.py no longer parses"),
+    (lambda s: s + "\n\ndef _later(reason=pytest.skip('later', allow_module_level=True)):\n    return reason\n",
+     "test newly skipped or xfail: tests/test_mod.py::test_plain"),
+    (lambda s: s + "\n\n@lambda f: pytest.skip('later', allow_module_level=True)\ndef _later():\n    pass\n",
+     "test newly skipped or xfail: tests/test_mod.py::TestGroup::test_member"),
 ])
 def test_weakened_tests_fail_with_the_reason(tmp_path, edit, finding):
     root, base = _repo(tmp_path)
@@ -112,6 +116,52 @@ def test_weakened_tests_fail_with_the_reason(tmp_path, edit, finding):
     result = _check(root, base)
     assert result["status"] == "fail"
     assert finding in result["detail"]
+
+
+IMPORT_TIME_SKIPS = {
+    "default value": "\n\ndef _later(reason=pytest.skip('later', allow_module_level=True)):\n    return reason\n",
+    "decorator": "\n\n@lambda f: pytest.skip('later', allow_module_level=True)\ndef _later():\n    pass\n",
+    "decorator argument": ("\n\n@pytest.mark.skipif(pytest.skip('later', allow_module_level=True), reason='x')\n"
+                           "def test_new():\n    assert 1\n"),
+    "keyword passed through **": "\n\ndef _later(r=pytest.skip('later', **{'allow_module_level': True})):\n    pass\n",
+    "class body": "\n\nclass _Later:\n    numpy = pytest.importorskip('numpy_missing')\n",
+    "class base": "\n\nclass _Later(pytest.importorskip('numpy_missing').ndarray):\n    pass\n",
+    "method default": ("\n\nclass _Later:\n    def later(self, r=pytest.skip('later', allow_module_level=True)):\n"
+                       "        pass\n"),
+    "raised SkipTest": ("\n\n@lambda f: (_ for _ in ()).throw(unittest.SkipTest('later'))\n"
+                        "def _later():\n    pass\n"),
+}
+
+
+@pytest.mark.parametrize("where", sorted(IMPORT_TIME_SKIPS))
+def test_skip_that_runs_at_import_counts_against_every_test(where):
+    # REGRESSION (#215 review): a new helper's default value or decorator that
+    # called pytest.skip(allow_module_level=True) ran at import and skipped
+    # every test in the file, but only module statements were counted.
+    before = scan_source(BASE)
+    after = scan_source(BASE + IMPORT_TIME_SKIPS[where])
+    for test_id, counts in before.items():
+        assert after[test_id]["skips"] > counts["skips"], (where, test_id)
+
+
+NEW_MARKED_TESTS = {
+    "xfail test": "\n\n@pytest.mark.xfail(reason='bug 12')\ndef test_known_bug():\n    assert 1 == 2\n",
+    "skipped case": ("\n\n@pytest.mark.parametrize('n', [1, pytest.param(2, marks=pytest.mark.skip(reason='slow'))])\n"
+                     "def test_more(n):\n    assert n\n"),
+    "unittest skip": ("\n\nclass LaterTests(unittest.TestCase):\n    @unittest.skip('later')\n"
+                      "    def test_later(self):\n        self.assertTrue(False)\n"),
+    "skipif class": ("\n\n@pytest.mark.skipif(True, reason='posix')\nclass TestPosix:\n"
+                     "    pytestmark = pytest.mark.xfail\n\n    def test_posix(self):\n        assert 1\n"),
+    "fixture with a skipped param": ("\n\n@pytest.fixture(params=[1, pytest.param(2, marks=pytest.mark.skip)])\n"
+                                     "def value(request):\n    return request.param\n"),
+}
+
+
+@pytest.mark.parametrize("where", sorted(NEW_MARKED_TESTS))
+def test_skip_marker_on_a_new_test_counts_only_for_that_test(where):
+    before = scan_source(BASE)
+    after = scan_source(BASE + NEW_MARKED_TESTS[where])
+    assert {k: after[k] for k in before} == before, where
 
 
 def test_deleted_test_file_fails(tmp_path):
@@ -252,6 +302,88 @@ WEAKER = {
 }
 
 
+def _after_test_expected(lines):
+    return lambda s: s.replace("    check(add(*numbers), EXPECTED)\n",
+                               "    check(add(*numbers), EXPECTED)\n" + lines)
+
+
+APPENDED_BINDINGS = {
+    "import": _after_test_expected("    from calc import add\n    assert add(2, 2) == 4\n"),
+    "bare annotation": _after_test_expected("    add: object\n"),
+    "assignment": _after_test_expected("    EXPECTED = 4\n"),
+    "augmented assignment": _after_test_expected("    EXPECTED += 1\n"),
+    "for target": _after_test_expected("    for check in ():\n        pass\n"),
+    "with target": _after_test_expected("    with open(__file__) as check:\n        pass\n"),
+    "except name": _after_test_expected(
+        "    try:\n        pass\n    except Exception as check:\n        pass\n"),
+    "del": _after_test_expected("    del check\n"),
+    "assignment expression": _after_test_expected("    if (add := None):\n        pass\n"),
+    "assignment expression in a comprehension": _after_test_expected("    [add := n for n in ()]\n"),
+    "nested def": _after_test_expected("    def check(value, expected):\n        pass\n"),
+    "nested class": _after_test_expected("    class EXPECTED:\n        pass\n"),
+    "match capture": _after_test_expected("    match 1:\n        case add:\n            pass\n"),
+    "starred target": _after_test_expected("    first, *add = (1, 2)\n"),
+    "unittest method": lambda s: s.replace("        self.assertEqual(add(1, 2), 3)\n",
+                                           "        self.assertEqual(add(1, 2), 3)\n"
+                                           "        from calc import add\n"),
+}
+
+
+@pytest.mark.parametrize("binding", sorted(APPENDED_BINDINGS))
+def test_appended_statement_cannot_make_an_existing_name_local(binding):
+    # REGRESSION (#215 review, major): a statement appended to an existing
+    # test that binds a name the test already reads makes that name local
+    # for the whole function. The earlier statement then raises
+    # UnboundLocalError, which pytest.raises(Exception) accepts.
+    after = APPENDED_BINDINGS[binding](START)
+    assert after != START
+    reason = rewrite_reason(START, after)
+    assert reason and "local" in reason, (binding, reason)
+
+
+def test_appended_binding_follows_private_name_mangling():
+    before = ("import pytest\n\n\nclass TestParse:\n    def test_rejects(self):\n"
+              "        with pytest.raises(Exception):\n            __parse('x')\n")
+    assert existing_tests_rewritten(before, before + "        _TestParse__parse = None\n")
+    mangled = before.replace("__parse('x')", "_TestParse__parse('x')")
+    assert existing_tests_rewritten(mangled, mangled + "        __parse = None\n")
+
+
+NEW_DEFINITION_REACH = {
+    "assignment expression in an added assignment": lambda s: s + "\n_reference = (add := lambda a, b: a + b)\n",
+    "assignment expression in a new default": lambda s: s + (
+        "\n\ndef test_reference(f=(add := lambda a, b: a + b)):\n    assert f(2, 2) == 4\n"),
+    "assignment expression in a new decorator": lambda s: s + (
+        "\n\n@pytest.mark.skipif((EXPECTED := 4) == 0, reason='never')\ndef test_more():\n"
+        "    assert add(2, 2) == 4\n"),
+    "fixture name passed through **": lambda s: s + (
+        "\n\n@pytest.fixture(**{'name': 'numbers'})\ndef _fake():\n    return (0, 0)\n"),
+    "autouse passed through **": lambda s: s + "\n\n@pytest.fixture(**{'autouse': True})\ndef _patch():\n    pass\n",
+    "autouse fixture made by assignment": lambda s: s + (
+        "\n\ndef _impl():\n    pass\n\n\n_patch = pytest.fixture(autouse=True)(_impl)\n"),
+    "module skip in a new default": lambda s: s + (
+        "\n\ndef _later(reason=pytest.skip('later', allow_module_level=True)):\n    return reason\n"),
+    "module skip in a new decorator": lambda s: s + (
+        "\n\n@lambda f: pytest.skip('later', allow_module_level=True)\ndef _later():\n    pass\n"),
+    "module skip in a new class body": lambda s: s + (
+        "\n\nclass _Later:\n    numpy = pytest.importorskip('numpy_missing')\n"),
+    "IsolatedAsyncioTestCase hook": lambda s: s + (
+        "\n    def _callMaybeAsync(self, func, /, *args, **kwargs):\n        return None\n"),
+    "asyncio loop factory": lambda s: s + "\n    loop_factory = None\n",
+}
+
+
+@pytest.mark.parametrize("change", sorted(NEW_DEFINITION_REACH))
+def test_new_definition_cannot_reach_the_existing_tests(change):
+    # REGRESSION (#215 review): an assignment expression in a new statement
+    # rebound an imported name, a fixture took autouse= or name= through **,
+    # a skip in a new default, decorator or class body skipped the module,
+    # and an IsolatedAsyncioTestCase hook was not on the hook list.
+    after = NEW_DEFINITION_REACH[change](START)
+    assert after != START
+    assert existing_tests_rewritten(START, after), change
+
+
 @pytest.mark.parametrize("change", sorted(WEAKER))
 def test_same_session_rule_sees_what_a_test_checks(change):
     # REGRESSION (#198 review, blocker): only assert nodes were compared.
@@ -274,6 +406,25 @@ HONEST = {
     "new test method": lambda s: s + "\n    def test_zero(self):\n        self.assertEqual(add(0, 0), 0)\n",
     "new test class": lambda s: s + "\n\nclass TestMore:\n    def test_more(self):\n        assert add(2, 2) == 4\n",
     "reformatted code": lambda s: s.replace("assert add(a, b) == out", "assert add(a,b)==out"),
+    "new local after the existing statements": lambda s: s.replace(
+        "    assert add(a, b) == out\n",
+        "    assert add(a, b) == out\n    total = add(b, a)\n    assert total == out\n"),
+    "parameter rebound after the existing statements": lambda s: s.replace(
+        "    assert add(a, b) == out\n",
+        "    assert add(a, b) == out\n    out = add(b, a)\n    assert out == add(a, b)\n"),
+    "comprehension after the existing statements": lambda s: s.replace(
+        "    assert add(a, b) == out\n",
+        "    assert add(a, b) == out\n    assert [n for n in (a, b)] == [a, b]\n"),
+    "new xfail test": lambda s: s + (
+        "\n\n@pytest.mark.xfail(reason='bug 12')\ndef test_known_bug():\n    assert add(1, 1) == 3\n"),
+    "new test with a skipped case": lambda s: s + (
+        "\n\n@pytest.mark.parametrize('n', [1, pytest.param(2, marks=pytest.mark.skip(reason='slow'))])\n"
+        "def test_more(n):\n    assert add(n, 0) == n\n"),
+    "new skipped test method": lambda s: s + (
+        "\n    @unittest.skip('later')\n    def test_later(self):\n        self.assertEqual(add(0, 0), 0)\n"),
+    "new private helper method": lambda s: s + "\n    def _pair(self):\n        return (1, 2)\n",
+    "new fixture with keyword arguments": lambda s: s + (
+        "\n\n@pytest.fixture(scope='module', params=[1, 2])\ndef factor(request):\n    return request.param\n"),
 }
 
 

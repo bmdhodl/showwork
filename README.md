@@ -185,8 +185,9 @@ the pinned commit (`HEAD` when the requirement was declared). In a locked
 or `tests_intact` session that also changed non-test code, a covered test
 file must keep all of its session-start code: a changed expected value,
 parametrize case, constant, helper or fixture, an early `return`, a new
-skip, or a deleted or renamed test file is refused, and the refusal names
-that test file and the check. Adding tests passes. See
+skip, a statement appended to a test that rebinds a name the test reads, or
+a deleted or renamed test file is refused, and the refusal names that test
+file and the check. Adding tests passes. See
 [locked checks](docs/locked-checks.md).
 
 ## Limits and trust
@@ -213,7 +214,9 @@ of the actual outcome.
   New code (a new test, helper or file) is not analyzed and can still change
   what the existing tests see when it runs. Lock conftest files, helper
   modules, fixtures and runner configuration with `--path`, or the whole test
-  tree to forbid any change; `tests_intact` does not read them.
+  tree to forbid any change; `tests_intact` does not read them. The rule sees
+  changed code through the session snapshot, so code under a skipped
+  directory such as `build/` or `dist/` does not count as changed code.
 - A lock lives in the same agent-writable ledger. It catches changes made
   after the lock, but not an agent that never locks or rewrites a whole
   unanchored session file. The owner should run `lock` and commit the

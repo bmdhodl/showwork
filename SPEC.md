@@ -310,7 +310,18 @@ class or module `pytestmark`, `pytest.skip`/`xfail`/`importorskip`,
 `unittest.skip*`, `expectedFailure`, `skipTest`, `SkipTest`), when its
 assertion count fell (`assert` statements, calls named `assert*`, and
 `raises`/`warns`/`deprecated_call`), or when its literal parametrize case
-count fell. A deleted base test file MUST [test:
+count fell. A skip that runs at import inside a definition (in a decorator,
+a default value, an annotation, a class base or keyword, or a class body),
+such as `pytest.skip(..., allow_module_level=True)`, `importorskip` or a
+raised `SkipTest`, MUST [test:
+tests/test_tests_intact.py::test_skip_that_runs_at_import_counts_against_every_test]
+count against every test in the module [test:
+tests/test_check_lock.py::test_module_skip_hidden_in_a_new_definition_is_refused].
+A marker on a new test (`pytest.mark.skip`, `skipif` or `xfail`, a
+`pytest.param` mark, `unittest.skip(...)`, `skipIf`, `skipUnless`,
+`expectedFailure`) MUST [test:
+tests/test_tests_intact.py::test_skip_marker_on_a_new_test_counts_only_for_that_test]
+count only for that test. A deleted base test file MUST [test:
 tests/test_tests_intact.py::test_deleted_test_file_fails] fail. New tests and
 higher counts pass [test:
 tests/test_tests_intact.py::test_unchanged_and_strengthened_tests_pass].
@@ -323,8 +334,11 @@ repository cannot read.
 The comparison is by count and name. A test rewritten to assert something
 weaker with the same counts, an assertion moved into an unchanged helper, an
 early `return`, a renamed test (read as a deletion), dynamic parametrization,
-and markers applied through an alias are outside this check. The same-session
-rule below covers these inside a test file when non-test code also changed.
+markers and skips applied through an alias (`slow = pytest.mark.skip`,
+`from pytest import skip as later`) or a base class that is not a test class,
+and a skip reached through a helper, a fixture or `getattr` are outside this
+check. The same-session rule below covers these inside a test file when
+non-test code also changed.
 
 #### Same-session rewrite rule
 
@@ -343,16 +357,25 @@ fail, name the test file and the check, and refuse a clean close with
 
 - new module-level or class-level definitions, imports and assignments that
   bind only names the start copy does not use (as a name, attribute,
-  argument, keyword or identifier-like string), that are not collection or
-  setup hooks (`pytestmark`, `pytest_plugins`, `collect_ignore`,
-  `load_tests`, `setUpModule`, xunit `setup_*`/`teardown_*`, any
-  `unittest.TestCase` attribute, `pytest_*` and dunder names), that hold no
-  `global` or `nonlocal`, that add no fixture with `autouse=` or `name=`,
-  and that hold no skip or xfail outside a new definition;
+  argument, keyword or identifier-like string), counting the targets of
+  assignment expressions in their values, decorators and defaults; that are
+  not collection or setup hooks (`pytestmark`, `pytest_plugins`,
+  `collect_ignore`, `load_tests`, `setUpModule`, xunit
+  `setup_*`/`teardown_*`, any `unittest.TestCase` or
+  `unittest.IsolatedAsyncioTestCase` attribute, `pytest_*` and dunder
+  names); that hold no `global` or `nonlocal`; that add no fixture with
+  `autouse=` or `name=` (a `**` argument in a decorator counts, as does a
+  fixture made by an assignment with either keyword or `**`); that hold no
+  skip or xfail outside a new definition; and that hold no skip that runs at
+  import inside one (see `tests_intact`);
 - names added to an existing import, under the same rules;
 - statements appended after the last statement of an existing `test*`
-  function that do not make it a generator and hold no `global` or
-  `nonlocal`;
+  function that do not make it a generator, hold no `global` or
+  `nonlocal`, and bind no name that its existing statements read. Python
+  reads a name bound anywhere in a function as local in the whole function,
+  so such a binding (an import, assignment, annotation, loop, `with`,
+  `except`, `del`, assignment-expression, `match` or definition target)
+  changes what the earlier statements read;
 - cases appended to a literal `parametrize` argument list, with their ids.
 
 Everything else in the start copy must keep its code: decorators,
@@ -364,7 +387,18 @@ tests/test_check_lock.py::test_rewrite_that_keeps_every_assert_node_is_refused]
 fail, as MUST [test:
 tests/test_tests_intact.py::test_same_session_rule_sees_what_a_test_checks]
 a changed fixture, a skip marker, a hook, a shadowing definition and each
-other kind of change above, while pure additions MUST [test:
+other kind of change above. An appended statement that binds a name an
+existing statement of the test reads MUST [test:
+tests/test_tests_intact.py::test_appended_statement_cannot_make_an_existing_name_local]
+fail [test:
+tests/test_check_lock.py::test_appended_binding_that_makes_a_used_name_local_is_refused],
+as MUST [test:
+tests/test_tests_intact.py::test_new_definition_cannot_reach_the_existing_tests]
+an addition that rebinds a used name through an assignment expression,
+passes `autouse=` or `name=` through `**`, skips the module at import or
+overrides an `IsolatedAsyncioTestCase` hook [test:
+tests/test_check_lock.py::test_new_code_that_reaches_the_existing_tests_is_refused],
+while pure additions MUST [test:
 tests/test_tests_intact.py::test_same_session_rule_lets_honest_additions_pass]
 pass. A covered test file that was deleted, renamed, replaced by a symlink or
 rewritten so that it fails to parse MUST [test:
@@ -402,7 +436,20 @@ outside this rule, and an assertion updated together with the code there
 closes on its declared checks [test:
 tests/test_check_lock.py::test_unlocked_session_may_update_an_assertion_with_the_code].
 Conftest hooks, fixtures in other modules, helper modules and runner
-configuration are not test files; lock them instead.
+configuration are not test files; lock them instead. A fixture, marker or
+skip applied through an alias (`from pytest import fixture as f`) or
+`getattr` is new code, as is a method added to an existing test class that
+overrides a method of a base class the rule does not know (one from a helper
+module or a third-party framework); lock the test files to refuse those too.
+
+The rule sees changed code only through the session snapshot. Code under a
+directory the snapshot skips (such as `build/`, `dist/`, `coverage/` or
+`venv/` at any depth, `*.egg-info` and the session's ignore patterns; see
+`docs/snapshot-exclusions.md`) does not count as changed code, so a test
+edited together with it is not judged by this rule. `--base` does not excuse
+a covered test file: when a merge of the base branch during the session
+changed an existing test in one, the close is refused. Merge before `start`,
+or start a new session after the merge.
 
 ## Integrity chain (`spec-v0.2`)
 

@@ -13,8 +13,10 @@ session, every test file that existed at session start and that a declared
 check covers must still hold its session-start code: tests may be added, an
 existing test may gain statements after its last one, a parametrize list may
 gain cases, and an import may gain names, but nothing that existed may be
-removed, changed, wrapped, reordered or shadowed. A deleted, renamed,
-symlinked or unparsable test file fails. See `rewrite_reason`.
+removed, changed, wrapped, reordered or shadowed. An appended statement may not
+bind a name the test already reads, because Python would then read that name
+as a local for the whole test. A deleted, renamed, symlinked or unparsable
+test file fails. See `rewrite_reason`.
 
 The session-start copy is read from Git objects: the first commit among each
 `tests_intact` base, the commit the lock recorded, the commit the session
@@ -42,6 +44,10 @@ MAX_FINDINGS_SHOWN = 5
 GIT_TIMEOUT_S = 30
 SKIP_NAMES = frozenset({"skip", "skipif", "xfail", "skipIf", "skipUnless",
                         "expectedFailure", "skipTest", "SkipTest", "importorskip"})
+# Skip names that only label the item they decorate. Any other skip name that
+# runs at import (in a decorator, a default value, a class base or a class
+# body) can skip the whole module; see `_skip_actions`.
+MARKER_ONLY = frozenset({"skipif", "skipIf", "skipUnless", "expectedFailure"})
 RAISES_NAMES = frozenset({"raises", "warns", "deprecated_call"})
 # Names that change how pytest or unittest collects or runs the tests around
 # them. A definition added to an existing test file or class may not take one.
@@ -49,15 +55,26 @@ MODULE_HOOKS = frozenset({
     "pytestmark", "pytest_plugins", "collect_ignore", "collect_ignore_glob", "load_tests",
     "setUpModule", "tearDownModule", "setup_module", "teardown_module",
     "setup_function", "teardown_function", "setup", "teardown"})
-CLASS_HOOKS = frozenset(dir(unittest.TestCase)) | frozenset({
-    "asyncSetUp", "asyncTearDown", "addAsyncCleanup", "enterAsyncContext",
-    "pytestmark", "setup_method", "teardown_method", "setup_class", "teardown_class",
-    "setup", "teardown"})
+# unittest attributes that other supported Python versions define or call, so
+# a check on one version refuses an override that another version would run.
+UNITTEST_INTERNALS = frozenset({
+    "_addDuration", "_addSkip", "_assertNotWarns", "_deprecate", "_feedErrorsToResult",
+    "_outcome", "_testMethodName", "_testMethodDoc", "_cleanups", "_subtest", "_type_equality_funcs",
+    "_callAsync", "_callMaybeAsync", "_setupAsyncioRunner", "_tearDownAsyncioRunner",
+    "_asyncioRunner", "_asyncioTestContext", "_setupAsyncioLoop", "_tearDownAsyncioLoop",
+    "_asyncioLoopRunner", "_asyncioTestLoop", "_asyncioCallsQueue", "loop_factory"})
+CLASS_HOOKS = (frozenset(dir(unittest.TestCase)) | frozenset(dir(unittest.IsolatedAsyncioTestCase))
+               | UNITTEST_INTERNALS | frozenset({
+                   "asyncSetUp", "asyncTearDown", "addAsyncCleanup", "enterAsyncContext",
+                   "pytestmark", "setup_method", "teardown_method", "setup_class", "teardown_class",
+                   "setup", "teardown"}))
 FIXTURE_REACH = frozenset({"autouse", "name"})
+FIXTURE_NAMES = frozenset({"fixture", "yield_fixture"})
 PARAMETRIZE_ROLES = ("argnames", "argvalues", "indirect", "ids", "scope")
 EXTENDABLE_ROLES = frozenset({"argvalues", "ids"})
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
 
 
 def is_test_file(rel: str) -> bool:
@@ -92,6 +109,62 @@ def _terminal(node: ast.AST) -> str | None:
 
 def _skip_marks(node: ast.AST) -> int:
     return sum(_terminal(n) in SKIP_NAMES for n in ast.walk(node))
+
+
+def _skip_actions(node: ast.AST) -> int:
+    """Skip names in `node` that skip a whole module when they run at import.
+
+    A marker labels only the item it decorates: `pytest.mark.skip`, `xfail`
+    and `skipif`, unittest's `skipIf`, `skipUnless` and `expectedFailure`,
+    and `skip(...)` called with plain arguments (`unittest.skip("why")`;
+    pytest's `skip` fails the import without `allow_module_level`). Every
+    other skip name counts: `importorskip`, `SkipTest`, `skipTest`, and a
+    `skip` called with `allow_module_level` or `**` or passed on uncalled.
+    """
+    plain_calls = {id(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)
+                   and all(k.arg not in (None, "allow_module_level") for k in n.keywords)}
+    count = 0
+    for n in ast.walk(node):
+        name = _terminal(n)
+        if name not in SKIP_NAMES or name in MARKER_ONLY:
+            continue
+        if isinstance(n, ast.Attribute) and _terminal(n.value) == "mark":
+            continue
+        if name in ("skip", "xfail") and id(n) in plain_calls:
+            continue
+        count += 1
+    return count
+
+
+def _header(definition: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[ast.AST]:
+    """A definition's decorators, defaults, annotations, bases and keywords.
+
+    Python runs these in the enclosing scope when it runs the definition.
+    """
+    type_params = getattr(definition, "type_params", [])
+    if isinstance(definition, ast.ClassDef):
+        return [*definition.decorator_list, *definition.bases, *definition.keywords, *type_params]
+    args = definition.args
+    every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+    return [*definition.decorator_list, *args.defaults,
+            *[d for d in args.kw_defaults if d is not None],
+            *[a.annotation for a in every if a is not None and a.annotation is not None],
+            *([definition.returns] if definition.returns is not None else []), *type_params]
+
+
+def _definition_parts(stmt: ast.stmt) -> list[ast.AST]:
+    """The parts of a statement that run when the statement itself runs.
+
+    For a definition these are its header and, for a class, its body with the
+    headers of its methods. A function body runs only when it is called.
+    """
+    if not isinstance(stmt, DEFINITIONS):
+        return [stmt]
+    parts = _header(stmt)
+    if isinstance(stmt, ast.ClassDef):
+        for inner in stmt.body:
+            parts += _definition_parts(inner)
+    return parts
 
 
 def _assertions(function: ast.AST) -> int:
@@ -153,8 +226,12 @@ def scan_source(source: str | bytes) -> dict[str, dict]:
     tree = ast.parse(source)
     tests: dict[str, dict] = {}
     # Module-level pytestmark, pytest.skip(allow_module_level=True) and
-    # importorskip apply to every test in the file.
+    # importorskip apply to every test in the file. So does a skip call that
+    # runs at import inside a definition: in a decorator, a default value, a
+    # class base or a class body.
     module_skips = sum(_skip_marks(s) for s in _non_definitions(tree.body))
+    module_skips += sum(_skip_actions(part) for s in tree.body if isinstance(s, DEFINITIONS)
+                        for part in _definition_parts(s))
     _collect(tree.body, "", module_skips, tests)
     return tests
 
@@ -250,6 +327,95 @@ def _bound_names(stmt: ast.stmt) -> list[str] | None:
     return None
 
 
+def _walrus_targets(nodes: list[ast.AST]) -> set[str]:
+    """Targets of assignment expressions in `nodes`, outside lambda bodies."""
+    names: set[str] = set()
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        if isinstance(node, ast.Lambda):
+            stack += [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _scope_bindings(nodes: list[ast.AST]) -> set[str]:
+    """Names that `nodes` bind in the scope that runs them, by Python's rules.
+
+    A nested function or class binds only its own name there, and only its
+    header runs there; a lambda body never does. A comprehension binds its
+    targets in a scope of its own, but an assignment expression inside it
+    binds in the enclosing scope.
+    """
+    names: set[str] = set()
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, DEFINITIONS):
+            names.add(node.name)
+            stack += _header(node)
+            continue
+        if isinstance(node, ast.Lambda):
+            stack += [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
+            continue
+        if isinstance(node, COMPREHENSIONS):
+            first = node.generators[0]
+            stack.append(first.iter)
+            inner = [n for n in ast.iter_child_nodes(node) if not isinstance(n, ast.comprehension)]
+            for generator in node.generators:
+                inner += [generator.target, *generator.ifs] + ([] if generator is first else [generator.iter])
+            names |= _walrus_targets(inner)
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, ast.alias) and node.name != "*":
+            names.add((node.asname or node.name).split(".")[0])
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _with_mangled_forms(names: set[str]) -> set[str]:
+    """`names` plus the private names each one could be the mangled form of.
+
+    Inside a class Python stores `__x` as `_Class__x`, so binding one form
+    binds the other.
+    """
+    found = set(names)
+    for name in names:
+        at = name.find("__", 2) if name.startswith("_") and not name.startswith("__") else -1
+        while at > 1:
+            if not name.endswith("__") and len(name) > at + 2:
+                found.add(name[at:])
+            at = name.find("__", at + 1)
+    return found
+
+
+def _locals_made_from_reads(old: ast.FunctionDef | ast.AsyncFunctionDef, old_body: list[ast.stmt],
+                            appended: list[ast.stmt]) -> list[str]:
+    """Names the start statements read that an appended statement makes local.
+
+    Python decides a function's local names from its whole body. A name bound
+    at the end is local everywhere in the function, so an earlier statement
+    that read it as a global or builtin now raises UnboundLocalError.
+    """
+    args = old.args
+    params = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+              if a is not None}
+    already_local = params | _scope_bindings(old_body)
+    reads = {n.id for stmt in old_body for n in ast.walk(stmt) if isinstance(n, ast.Name)}
+    if "super" in reads:
+        reads.add("__class__")
+    gained = _with_mangled_forms(_scope_bindings(appended)) - already_local
+    return sorted(gained & _with_mangled_forms(reads))
+
+
 def _walk_own(node: ast.AST):
     """`ast.walk` that stays out of nested functions, lambdas and classes."""
     stack = [node]
@@ -265,6 +431,18 @@ def _rebinds_globals(stmt: ast.stmt) -> bool:
     return any(isinstance(n, (ast.Global, ast.Nonlocal)) for n in ast.walk(stmt))
 
 
+def _fixture_reach(nodes: list[ast.AST]) -> str | None:
+    """`autouse=`, `name=` or a `**` argument among `nodes`, as text; None when absent.
+
+    `**` can carry either keyword, so it counts as both.
+    """
+    for root in nodes:
+        for node in ast.walk(root):
+            if isinstance(node, ast.keyword) and (node.arg is None or node.arg in FIXTURE_REACH):
+                return "a ** argument" if node.arg is None else f"{node.arg}="
+    return None
+
+
 def _added_statement_problem(stmt: ast.stmt, names: set[str], hooks: frozenset[str]) -> str | None:
     """Why a statement added to an existing module or class body is not a pure addition."""
     if isinstance(stmt, ast.Pass) or _is_docstring(stmt):
@@ -275,7 +453,8 @@ def _added_statement_problem(stmt: ast.stmt, names: set[str], hooks: frozenset[s
         kind = type(stmt).__name__.lower()
         return (f"line {line} adds {'an' if kind[0] in 'aeiou' else 'a'} {kind} statement among "
                 "the existing tests; only new definitions, imports and assignments may be added")
-    for name in bound:
+    # An assignment expression in a value, decorator or default binds here too.
+    for name in sorted(set(bound) | _scope_bindings([stmt])):
         if name in names:
             return f"line {line} redefines {name!r}, which the session-start copy uses"
         if _is_hook(name, hooks):
@@ -283,13 +462,20 @@ def _added_statement_problem(stmt: ast.stmt, names: set[str], hooks: frozenset[s
     if _rebinds_globals(stmt):
         return f"line {line} adds a global or nonlocal rebinding"
     if isinstance(stmt, DEFINITIONS):
-        for decorator in stmt.decorator_list:
-            for node in ast.walk(decorator):
-                if isinstance(node, ast.keyword) and node.arg in FIXTURE_REACH:
-                    return (f"line {line} adds {stmt.name!r} with {node.arg}=, which reaches "
-                            "the existing tests")
-    elif _skip_marks(stmt):
+        reach = _fixture_reach(stmt.decorator_list)
+        if reach:
+            return (f"line {line} adds {stmt.name!r} with {reach} in a decorator, which can reach "
+                    "the existing tests")
+        if any(_skip_actions(part) for part in _definition_parts(stmt)):
+            return (f"line {line} adds {stmt.name!r} with a skip that runs at import, which skips "
+                    "the existing tests")
+        return None
+    if _skip_marks(stmt):
         return f"line {line} adds a skip or xfail outside a new test"
+    if any(_terminal(node) in FIXTURE_NAMES for node in ast.walk(stmt)):
+        reach = _fixture_reach([stmt])
+        if reach:
+            return f"line {line} makes a fixture with {reach}, which can reach the existing tests"
     return None
 
 
@@ -333,12 +519,17 @@ def _function_problem(old, new, where: str) -> str | None:
         return None if _same_list(old_body, new_body) else f"{where} has a changed body"
     if not _same_list(old_body, new_body[:len(old_body)]):
         return f"{where} has an existing statement removed, changed, wrapped or preceded by a new one"
-    for stmt in new_body[len(old_body):]:
+    appended = new_body[len(old_body):]
+    for stmt in appended:
         if _rebinds_globals(stmt):
             return f"{where} gains a global or nonlocal rebinding"
         if not isinstance(stmt, (*DEFINITIONS, ast.Lambda)) and any(
                 isinstance(n, (ast.Yield, ast.YieldFrom)) for n in _walk_own(stmt)):
             return f"{where} becomes a generator, which test runners do not run as a test"
+    gained = _locals_made_from_reads(old, old_body, appended)
+    if gained:
+        return (f"{where} gains a statement that binds {gained[0]!r}, which turns its existing use "
+                f"of {gained[0]!r} into a local name")
     return None
 
 

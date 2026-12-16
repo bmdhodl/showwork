@@ -3,6 +3,21 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- The same-session rule and `tests_intact` close more gaps found in review of
+  the #198 follow-up (details in the private advisory). A statement appended
+  to an existing test may no longer bind a name the test already reads,
+  because Python then treats that name as local in the whole test. An
+  assignment expression in a new statement, decorator or default counts as a
+  binding. A `**` argument in a new decorator, and a fixture made by an
+  assignment with `autouse=`, `name=` or `**`, are refused. A skip that runs
+  at import inside a definition (a decorator, default value, class base or
+  class body) now counts against every test in the module for
+  `tests_intact`, and the rule refuses it in a new definition; a marker on a
+  new test still counts only for that test. `IsolatedAsyncioTestCase`
+  attributes count as hooks. SPEC.md and `docs/locked-checks.md` now state
+  that code in a directory the snapshot skips is not judged as changed code,
+  that `--base` does not excuse a covered test file, and how to import a new
+  name that collides with an attribute name.
 - The same-session rule of `showwork lock` and `tests_intact` now checks what
   a covered test file holds, not only its `assert` statements (#198
   follow-up). In a locked or `tests_intact` session that also changed

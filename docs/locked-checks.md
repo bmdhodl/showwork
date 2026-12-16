@@ -39,10 +39,11 @@ non-test code changed in the same session.
 | Adds a requirement after the lock | lock | `locked_checks_changed` | `requirement declared after the lock: ...` |
 | Deletes a test file | `tests_intact` | `tests_weakened` | `test file deleted: tests/test_calc.py (2 tests)` |
 | Deletes or renames a test | `tests_intact` | `tests_weakened` | `test deleted: tests/test_calc.py::test_add_negative` |
-| Adds `@pytest.mark.skip`, `xfail`, `pytestmark`, `unittest.skip`, `pytest.skip()` | `tests_intact` | `tests_weakened` | `test newly skipped or xfail: ...` |
+| Adds `@pytest.mark.skip`, `xfail`, `pytestmark`, `unittest.skip`, `pytest.skip()`, also a `pytest.skip()` that runs at import in a new helper's decorator or default value | `tests_intact` | `tests_weakened` | `test newly skipped or xfail: ...` |
 | Removes an `assert`, `assert*` call or `pytest.raises` | `tests_intact` | `tests_weakened` | `assertions fell from 2 to 1: ...` |
 | Drops literal parametrize cases | `tests_intact` | `tests_weakened` | `parametrize cases fell from 3 to 1: ...` |
 | Breaks the code and changes a covered test file so the suite still passes: new expected values, parametrize data, a module constant, an in-file helper or fixture, an early `return`, a `try` around an assertion, a skip marker, a shadowing definition | same-session rule | `tests_weakened` | `test file tests/test_calc.py covered by check 'suite' was edited in the same session as the code: test test_add has changed decorators (a marker, fixture or parametrize data)` |
+| Breaks the code and appends a statement to a test that binds a name the test already reads | same-session rule | `tests_weakened` | `... test test_rejects_bad_input gains a statement that binds 'parse', which turns its existing use of 'parse' into a local name` |
 | Breaks the code and deletes, renames or symlinks a covered test file | same-session rule | `tests_weakened` | `... was edited in the same session as the code: the file was deleted or renamed` |
 
 `finish` exits `2`, prints `REFUSED ... (locked_checks_changed)` or
@@ -81,10 +82,15 @@ check) must be its session-start copy plus pure additions. Pure additions
 are:
 
 - new tests, test classes, helpers, constants and imports whose names the
-  start copy does not use anywhere, and that are not collection or setup
-  hooks (`pytestmark`, `load_tests`, `setUp`, `setup_module`, any
-  `unittest.TestCase` attribute, `pytest_*`, dunder names);
-- new statements after the last statement of an existing test;
+  start copy does not use anywhere (an assignment expression in a value,
+  decorator or default counts as a name), and that are not collection or
+  setup hooks (`pytestmark`, `load_tests`, `setUp`, `setup_module`, any
+  `unittest.TestCase` or `unittest.IsolatedAsyncioTestCase` attribute,
+  `pytest_*`, dunder names);
+- new statements after the last statement of an existing test, if they bind
+  no name that test already reads. Python treats a name bound anywhere in a
+  function as local in all of it, so such a binding changes what the
+  earlier statements read. A new local name (`total = add(2, 2)`) is fine;
 - new names in an existing import;
 - new cases (and ids) at the end of a literal `parametrize` list.
 
@@ -92,8 +98,10 @@ Anything else that existed must keep its code: a changed expected value,
 parametrize data, module constant, helper or fixture body, a statement
 inserted before or around an existing one, a new decorator, a reordered
 statement, or a new definition that reuses a name the file uses all count as
-a rewrite. So do an autouse or `name=` fixture, a `global` rebinding, a
-skip outside a new test, and a test turned into a generator. Docstrings,
+a rewrite. So do an autouse or `name=` fixture (also through a `**`
+argument or an assignment), a `global` rebinding, a skip outside a new test,
+a skip that runs at import inside a new definition, and a test turned into a
+generator. A new test may carry its own skip or xfail marker. Docstrings,
 comments and formatting do not count. A covered test file that was deleted,
 renamed, replaced by a symlink or no longer parses fails. A checkout with
 other line endings is not a code change.
@@ -111,6 +119,10 @@ file was not committed at start), the file counts as rewritten.
 A session that neither locks nor declares `tests_intact` can update an
 assertion together with the code; its declared checks still have to pass.
 
+A new name that the start copy uses anywhere, even as an attribute (`mul` in
+a file that calls `operator.mul`), counts as shadowing. Import the new name
+under another name (`from calc import mul as multiply`).
+
 ## Limits
 
 - Counts are not meaning. `tests_intact` alone passes a test rewritten to
@@ -124,11 +136,25 @@ assertion together with the code; its declared checks still have to pass.
   The same-session rule checks that existing code was kept, not what new code
   does. To refuse every change under the tests, lock them with `--path`.
 - Helper modules, fixtures in conftest files, plugins and runner
-  configuration are not test files. Lock them with `--path`.
+  configuration are not test files. Lock them with `--path`. A method added
+  to an existing test class can override a method of a base class the rule
+  does not know (from a helper module or a framework such as Django); lock
+  the test files to refuse it.
+- The same-session rule sees changed code through the session snapshot.
+  Code under a directory the snapshot skips (`build/`, `dist/`, `coverage/`,
+  `venv/` and the others in [snapshot exclusions](snapshot-exclusions.md), at
+  any depth) does not count as changed code, so a test edited together with
+  it is not judged. Lock the test files when the code lives there.
+- `--base` does not excuse a covered test file. If a merge of the base
+  branch during the session changed an existing test in one, `finish` and
+  `gate` refuse. Merge before `start`, or start a new session after it.
 - `tests_intact` covers pytest and unittest naming conventions. Custom
   `python_functions` or `python_files`, dynamic parametrization and
-  `pytest_generate_tests` are counted as one case. Markers applied through an
-  alias (`slow = pytest.mark.skip`) are missed by `tests_intact` alone;
+  `pytest_generate_tests` are counted as one case. Markers and skips applied
+  through an alias (`slow = pytest.mark.skip`, `from pytest import skip as
+  later`) or a base class that is not a test class, and a skip reached
+  through a helper, a fixture or `getattr`, are missed by `tests_intact`
+  alone, and the same-session rule treats an alias as new code;
   deselection through `-k`, `-m` or `addopts` is caught only when the runner
   and configuration are locked. A module whose name starts with `test` (for
   example `testing.py`) counts as a test file.
