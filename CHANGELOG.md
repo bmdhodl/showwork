@@ -3,6 +3,42 @@
 All notable changes to showwork are recorded here.
 
 ## Unreleased
+- The default test contract from `showwork init` now binds a session at
+  `start` only, and verification holds the session to the committed contract
+  (#205 follow-up). `start` binds the contract committed at `HEAD`, or the
+  working copy when no commit holds one; `finish` no longer declares it.
+  `verify --session`, `finish` and `gate` read the contract at `--base` when
+  given, else at `HEAD`, and fail with `refuse_reason:
+  default_contract_mismatch` when the session has no `tests` requirement or
+  that requirement runs a different command. A `HEAD` that Git cannot read,
+  or a `.git` that Git does not read as the project's repository, fails the
+  check instead of letting the working copy bind, even when the working copy
+  has no contract. So do a `HEAD` that names a tag, a branch ref that is a
+  dangling symbolic ref, and a `.git` with no Git on `PATH`; that message now
+  says Git is not on `PATH`. An unborn branch (`HEAD` names a ref under
+  `refs/heads/` that does not exist) still binds the working copy. The
+  requirement description now ends with the exact command. A session that
+  changes the contract closes against the command it started with; after
+  that change is committed, gate it with `--base`. The runner refuses a link
+  or junction for itself or `.showwork/`, runs the command in the project
+  root that the checker sets, and finds programs only through absolute
+  `PATH` entries outside the project. It never searches a `PATH` entry that
+  lies in the project, such as an activated `.venv`, even when a link there
+  leads outside, so a program file or link in the project cannot stand in
+  for the test command's own program, such as `npm`, `go` or `cargo`. On
+  Windows, the CLI also sets `NoDefaultCurrentDirectoryInExePath` for itself
+  and every command it starts, so a program file in the project root cannot
+  stand in for `git`, or for a program that a test script starts through
+  `cmd.exe`, such as `node` in an npm script. A test command that starts a
+  program in the project root by its bare name must name its path. These
+  rules do not cover every way a test tool can find programs in the project;
+  the private advisory tracks the open items. Only the session's `tests`
+  requirement chooses the runner's arguments; `require`, `claim` and
+  verification refuse any other command through it. Projects that ran `init` before this change need
+  `showwork init --force`, because the runner template changed. SPEC.md and
+  README document the contract and the honest sessions it refuses: a session
+  from before the contract existed, a branch whose base changed the
+  contract, and sessions started after an unmerged contract change.
 - New `showwork lock` and `tests_intact` check type refuse a clean close when
   the agent moved its own finish line (#179). `lock` records a `session.lock`
   event with the requirements digest and the SHA-256 of each command script

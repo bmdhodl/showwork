@@ -295,6 +295,8 @@ def test_runner_finds_a_program_through_path_lookup(tmp_path, monkeypatch):
         tool.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
         tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    # showwork runs the runner in the project root; programs there never count.
+    monkeypatch.chdir(tmp_path / "project")
     assert runner.main(["faketool", "test"]) == 3
     assert runner.main(["no-such-showwork-tool"]) == 127
     assert runner.resolve(["python", "-V"]) == [sys.executable, "-V"]

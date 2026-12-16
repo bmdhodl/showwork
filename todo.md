@@ -4,6 +4,16 @@
 
 - [x] `showwork init` detects an obvious test command and writes a default contract (#178)
 - [x] `start` / `finish` apply that contract so a close can PASS or REFUSE without `require` / `claim`
+- [x] #205 follow-up: only `start` binds the contract (the committed copy); verify, finish and
+  gate refuse a session whose `tests` requirement is missing or differs from the contract at
+  `--base` or `HEAD`; the runner refuses links, ignores programs inside the project, and runs
+  only the bound command
+- [x] #216 review round 1: the runner never searches a `PATH` entry inside the project, even
+  through a link; a `HEAD` that Git cannot read fails the check; SPEC and README name the
+  honest sessions that the binding refuses
+- [x] #216 review round 2: on Windows, the CLI turns off the current-directory program search
+  for itself and its commands (`git.exe`, and `node.cmd` under npm's `cmd.exe`); an unborn
+  branch must be a missing ref under `refs/heads/`; a missing Git is named in the refusal
 - [x] Tests cover detection, idempotency, no-overwrite, and fail-then-pass finish
 - [x] PR for #178 (do not merge)
 

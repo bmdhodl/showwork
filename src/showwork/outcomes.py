@@ -35,6 +35,10 @@ def record_requirement(root: Path, session: str, requirement_id: str,
     error = validate_check_shape(check, root)
     if error:
         raise ValueError(error)
+    from .contract import runner_use_error
+    error = runner_use_error(root, session, requirement_id, check)
+    if error:
+        raise ValueError(error)
     if scope == "behavior" and check.get("type") != "command":
         raise ValueError("behavior requires an executable command check; file text is not behavior")
     if any(e.get("session") == session and e.get("event") == LOCK_EVENT for e in load_all_events(root)):

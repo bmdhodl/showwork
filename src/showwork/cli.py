@@ -26,7 +26,7 @@ import os
 import re
 import shutil
 import subprocess
-from .process import run_process
+from .process import never_search_current_directory, run_process
 from . import __version__
 import sys
 from pathlib import Path
@@ -396,6 +396,9 @@ def _host_session() -> str | None:
     return os.environ.get(HOST_SESSION_ENV, "").strip() or None
 
 def main(argv: list[str] | None = None) -> int:
+    # showwork runs in the project root: never let Windows start git, or a
+    # program that a test script names, from there.
+    never_search_current_directory()
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(prog="showwork",
                                  description="falsifiable claims + deterministic verification for AI agents")
@@ -686,8 +689,12 @@ def main(argv: list[str] | None = None) -> int:
             warn = command_stdout_warning(check) if check.get("type") == "command" else None
             if warn:
                 print(f"warning: {warn}", file=sys.stderr)
-        record_claim(root, args.session, args.claim, check=check,
-                     severity=args.severity, artifact=args.artifact)
+        try:
+            record_claim(root, args.session, args.claim, check=check,
+                         severity=args.severity, artifact=args.artifact)
+        except ValueError as exc:
+            print(f"claim rejected: {exc}", file=sys.stderr)
+            return 2
         print("claim recorded" + ("" if check else " (no check: recorded, not verifiable)"))
         return 0
 
@@ -731,7 +738,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "finish":
         try:
-            apply_default_contract(root, args.session)
+            # finish never declares the init contract; only start binds it.
+            # Verification refuses a session that lacks the committed contract.
             code, state = finish_session(root, args.session, status=args.status,
                                          no_verify=args.no_verify, note=args.note,
                                          checks_only=args.checks_only, base=args.base)
