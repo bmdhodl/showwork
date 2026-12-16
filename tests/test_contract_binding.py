@@ -10,7 +10,14 @@ A review after #205 found ways around the default test contract:
 - the runner looked for programs in the project before ``PATH``;
 - any check could hand other programs to the runner.
 
-Each test below failed on main before the fix.
+A second review found two more:
+
+- a link inside an in-project ``PATH`` entry still supplied the program;
+- a ``HEAD`` that Git could not read counted as "no commit", so the working
+  copy of the contract bound the session.
+
+Each REGRESSION test below failed before its fix. The other tests pin
+behavior that SPEC.md documents.
 """
 
 from __future__ import annotations
@@ -232,6 +239,106 @@ def test_tests_requirement_description_names_the_command(tmp_path, capsys):
     assert "python -m pytest tests" in output
 
 
+def _declare_notes(root: Path) -> None:
+    """The agent's own requirement and claim, so the close reaches the checks."""
+    _write(root / "notes.md", "done\n")
+    assert _cli(root, "require", "--session", SESSION, "--id", "notes",
+                "--description", "notes exist", "--scope", "artifact",
+                "--type", "file_exists", "--path", "notes.md") == 0
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "notes exist",
+                "--type", "file_exists", "--path", "notes.md") == 0
+
+
+def _damage_head(root: Path, damage: str) -> None:
+    if damage == "garbage-head":
+        (root / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+    elif damage == "broken-branch-ref":
+        (root / ".git" / "refs" / "heads" / "main").write_text("garbage\n", encoding="utf-8")
+    else:  # missing-commit
+        (root / ".git" / "refs" / "heads" / "main").write_text("0" * 40 + "\n",
+                                                               encoding="utf-8")
+
+
+@pytest.mark.parametrize("damage", ["garbage-head", "broken-branch-ref", "missing-commit"])
+def test_head_that_git_cannot_read_fails_closed(tmp_path, capsys, damage):
+    # REGRESSION (minor): every failed HEAD probe counted as "no commit", so
+    # with HEAD damaged the weakened working copy bound the session and a
+    # failing suite closed with Outcome VERIFIED.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    _write_contract(root, WEAK)
+    _damage_head(root, damage)
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 2
+    assert "cannot read HEAD" in capsys.readouterr().err
+    _declare_notes(root)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert "cannot read HEAD" in output
+    assert _refuse_reason(root) == "default_contract_mismatch"
+
+
+def test_unreadable_head_with_the_contract_removed_fails_closed(tmp_path, capsys):
+    # REGRESSION (minor): with the working copy of the contract and its runner
+    # removed, a damaged HEAD hid the committed contract, so no tests
+    # requirement bound the session and the agent's own claim closed it.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=True)
+    (root / CONTRACT_REL).unlink()
+    (root / RUNNER_REL).unlink()
+    _damage_head(root, "garbage-head")
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 2
+    assert "cannot read HEAD" in capsys.readouterr().err
+    _declare_notes(root)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert _refuse_reason(root) == "default_contract_mismatch"
+
+
+def test_subdirectory_project_in_an_unreadable_repository_fails_closed(tmp_path, capsys):
+    # REGRESSION (minor): with the project's repository damaged, Git read an
+    # enclosing repository instead. Its HEAD holds no contract for this path,
+    # so the weakened working copy bound the session.
+    outer = _repo(tmp_path / "outer")
+    repo = _repo(outer / "repo")
+    root = repo / "app"
+    _write(root / "pytest.ini", "[pytest]\n")
+    _write(root / "tests" / "test_add.py", "def test_add():\n    assert 1 + 1 == 3\n")
+    _init(root, commit=False)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "app with showwork init")
+    _write_contract(root, WEAK)
+    (repo / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+    capsys.readouterr()
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 2
+    assert "Git reads the repository at" in capsys.readouterr().err
+    _declare_notes(root)
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
+    assert _refuse_reason(root) == "default_contract_mismatch"
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["unborn-branch", "no-git"])
+def test_project_with_no_commit_binds_the_working_copy(tmp_path, capsys, git):
+    # Control: a new repository with no commit yet, or a project outside Git,
+    # still binds the contract as written and closes on a passing suite.
+    root = tmp_path / "repo"
+    _write(root / "pytest.ini", "[pytest]\n")
+    _write(root / "tests" / "test_add.py", "def test_add():\n    assert 1 + 1 == 2\n")
+    if git:
+        _git(root, "init", "-q")
+    _init(root, commit=False)
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    assert _requirement_argv(root) == ["python", RUNNER_REL, "python", "-m", "pytest", "tests"]
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    assert "Outcome: VERIFIED" in output
+
+
 # ---------- honest sessions still close ----------
 
 
@@ -282,6 +389,64 @@ def test_committed_contract_session_verifies_and_gates(tmp_path, capsys):
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "receipt")
     code, result = _gate(root, capsys)
+    assert code == 0, result
+
+
+def test_contract_changed_on_the_base_refuses_until_a_new_session(tmp_path, capsys):
+    # Documented: the owner changes the contract on main while an honest
+    # branch is open. A gate with the new base refuses the branch's session;
+    # merge the base and start a new session to close the branch.
+    root = _repo(tmp_path / "repo", failing=False)
+    _init(root, commit=True)
+    _git(root, "checkout", "-q", "-b", "topic")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "receipt")
+    _git(root, "checkout", "-q", "main")
+    _write_contract(root, ["python", "-m", "pytest", "tests", "-q"])
+    _git(root, "commit", "-q", "-am", "change the test command")
+    _git(root, "checkout", "-q", "topic")
+    code, result = _gate(root, capsys, "--base", "main")
+    assert code == 2
+    assert any("contract at base" in error for error in result["errors"])
+    _git(root, "merge", "-q", "--no-edit", "main")
+    assert _cli(root, "start", "--session", "s2", "--agent", "cursor") == 0
+    capsys.readouterr()
+    assert _cli(root, "finish", "--session", "s2", "--status", "ok") == 0
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "receipt after the merge")
+    capsys.readouterr()
+    code = _cli(root, "gate", "--session", "s2", "--require-tracked", "--json", "--base", "main")
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0, result
+
+
+def test_session_closed_before_the_contract_needs_a_pre_contract_base(tmp_path, capsys):
+    # Documented: a session that closed before any contract was committed has
+    # no tests requirement. Once the contract is committed, re-verifying it
+    # needs a base revision that holds no contract.
+    root = _repo(tmp_path / "repo", failing=False)
+    _git(root, "checkout", "-q", "-b", "adopt")
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    _write(root / "notes.md", "done\n")
+    assert _cli(root, "require", "--session", SESSION, "--id", "notes",
+                "--description", "notes exist", "--scope", "artifact",
+                "--type", "file_exists", "--path", "notes.md") == 0
+    assert _cli(root, "claim", "--session", SESSION, "--claim", "notes exist",
+                "--type", "file_exists", "--path", "notes.md") == 0
+    code, output = _finish(root, capsys)
+    assert code == 0, output
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "work before showwork init")
+    _init(root, commit=True)
+    capsys.readouterr()
+    assert _cli(root, "verify", "--session", SESSION, "--no-report") != 0
+    assert f"no '{DEFAULT_REQUIREMENT_ID}' requirement" in capsys.readouterr().out
+    code, result = _gate(root, capsys)
+    assert code == 2
+    code, result = _gate(root, capsys, "--base", "main")
     assert code == 0, result
 
 
@@ -385,6 +550,71 @@ def test_runner_ignores_programs_inside_the_project(tmp_path, monkeypatch, place
         entries = ["tools", str(outside)]
     monkeypatch.setenv("PATH", os.pathsep.join([*entries, os.environ.get("PATH", "")]))
     assert runner.main(["faketool"]) == 3
+
+
+def _link_directory(target: Path, link: Path) -> None:
+    """A junction on Windows (it needs no rights), else a directory symlink."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        _symlink(target, link, directory=True)
+
+
+@pytest.mark.parametrize("link", ["program-file", "path-entry", "parent-of-path-entry",
+                                  "absolute-program"])
+def test_runner_never_searches_a_path_entry_in_the_project(tmp_path, monkeypatch, link):
+    # REGRESSION (major): the runner skipped a program only when its resolved
+    # file lay in the project. A link inside an in-project PATH entry, such as
+    # an activated .venv, led outside the project and still replaced the real
+    # program. The real tool exits 3; the one behind the link exits 0.
+    root = _repo(tmp_path / "repo")
+    _init(root, commit=False)
+    runner = _load_runner(root)
+    real = tmp_path / "bin"
+    _fake_tool(real, "faketool", 3)
+    planted = tmp_path / "elsewhere" / ("Scripts" if os.name == "nt" else "bin")
+    _fake_tool(planted, "faketool", 0)
+    name = "faketool.cmd" if os.name == "nt" else "faketool"
+    entry = root / ".venv" / planted.name
+    if link in ("program-file", "absolute-program"):
+        entry.mkdir(parents=True)
+        _symlink(planted / name, entry / name)
+    elif link == "path-entry":
+        _link_directory(planted, entry)
+    else:
+        _link_directory(planted.parent, root / ".venv")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(entry), str(real), os.environ.get("PATH", "")]))
+    if link == "absolute-program":
+        assert runner.main([str(entry / name)]) == 127
+    else:
+        assert runner.main(["faketool"]) == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a junction needs no rights on Windows")
+def test_npm_through_a_junction_in_the_project_cannot_fake_a_pass(tmp_path, monkeypatch, capsys):
+    # REGRESSION (major): the same move end to end. An activated in-project
+    # .venv is first on PATH, and its Scripts directory is a junction to a
+    # directory outside the project that holds a passing npm.cmd.
+    root = tmp_path / "repo"
+    _write(root / "package.json", json.dumps({"name": "demo", "scripts": {"test": "node test.js"}}))
+    outside = tmp_path / "bin"
+    _fake_tool(outside, "npm", 1)
+    planted = tmp_path / "elsewhere"
+    _fake_tool(planted, "npm", 0)
+    entry = root / ".venv" / "Scripts"
+    _link_directory(planted, entry)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(entry), str(outside),
+                                                os.environ.get("PATH", "")]))
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    assert _cli(root, "init") == 0
+    assert _cli(root, "start", "--session", SESSION, "--agent", "cursor") == 0
+    code, output = _finish(root, capsys)
+    assert code == 2
+    assert "Outcome: VERIFIED" not in output
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows looks for programs in the current directory")

@@ -8,6 +8,9 @@
   gate refuse a session whose `tests` requirement is missing or differs from the contract at
   `--base` or `HEAD`; the runner refuses links, ignores programs inside the project, and runs
   only the bound command
+- [x] #216 review round 1: the runner never searches a `PATH` entry inside the project, even
+  through a link; a `HEAD` that Git cannot read fails the check; SPEC and README name the
+  honest sessions that the binding refuses
 - [x] Tests cover detection, idempotency, no-overwrite, and fail-then-pass finish
 - [x] PR for #178 (do not merge)
 

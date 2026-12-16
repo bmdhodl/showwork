@@ -21,6 +21,19 @@ PYTHON_NAMES = {"python", "python3", "python.exe"}
 
 
 def _inside(path: Path, root: Path) -> bool:
+    """True when a path lies in the project, or a link leads into it.
+
+    A link inside the project can lead outside it, so its place counts, not
+    only its target: compare the absolute path and each of its parents with
+    the root. samefile also matches 8.3 short names and a different case.
+    """
+    absolute = Path(os.path.abspath(path))
+    for place in (absolute, *absolute.parents):
+        try:
+            if os.path.samefile(place, root):
+                return True
+        except OSError:
+            continue
     try:
         path.resolve().relative_to(root)
     except ValueError:
@@ -43,7 +56,9 @@ def find_program(program: str, root: Path) -> str | None:
 
     shutil.which looks in the current directory first on Windows, and the
     current directory is the project root, so a new npm.cmd there replaced
-    the real npm. Search only absolute PATH entries, and skip any match that
+    the real npm. Search only absolute PATH entries outside the project.
+    Never search an entry that lies in the project, such as an activated
+    .venv, even when a link there leads outside it, and skip any match that
     resolves inside the project.
     """
     if os.path.dirname(program):
@@ -52,7 +67,7 @@ def find_program(program: str, root: Path) -> str | None:
             return str(candidate)
         return None
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
+        if not entry or not os.path.isabs(entry) or _inside(Path(entry), root):
             continue
         for name in _file_names(program):
             candidate = Path(entry) / name

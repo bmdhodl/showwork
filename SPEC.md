@@ -872,13 +872,41 @@ close against the command it started with; after that change is committed,
 only a gate with the base it merges into accepts it. A session that started
 before any contract existed MAY [test:
 tests/test_contract_binding.py::test_session_started_before_init_closes_on_its_own_requirements]
-close on its own requirements. A Git read that fails fails the check. Git reads
-ignore replace refs. The rows have type `default_contract`; they are synthetic,
-never satisfy minimum proof, and a `--base` excuses none of them. A refused
-close MUST [test:
+close on its own requirements.
+
+Without a base, no commit holds a contract when Git finds no repository at
+the project, or when `HEAD` is an unborn branch (a branch with no commit yet);
+the working copy then binds. When the project has a `.git` that Git does not
+read as the project's repository, `start` MUST [test:
+tests/test_contract_binding.py::test_subdirectory_project_in_an_unreadable_repository_fails_closed]
+bind nothing, and verification fails the check. The same MUST [test:
+tests/test_contract_binding.py::test_head_that_git_cannot_read_fails_closed] hold when
+`HEAD` names no commit and is not an unborn branch, for example when `HEAD`
+or its branch ref is damaged. Both MUST [test:
+tests/test_contract_binding.py::test_unreadable_head_with_the_contract_removed_fails_closed]
+hold when the working copy has no contract, because the commit that cannot
+be read may hold one. Any other Git read that fails also fails the check.
+Git reads ignore replace refs. The rows have type `default_contract`; they
+are synthetic, never satisfy minimum proof, and a `--base` excuses none of
+them. A refused close MUST [test:
 tests/test_contract_binding.py::test_uncommitted_contract_edited_before_start_and_restored_refuses]
 record `refuse_reason: default_contract_mismatch` when such a row fails and no
 lock or `tests_intact` row does.
+
+These rules fail closed, so they also refuse some honest work. A session that
+closed before any contract was committed has no `tests` requirement. Once the
+contract is committed, `verify --session` and `gate --session` MUST [test:
+tests/test_contract_binding.py::test_session_closed_before_the_contract_needs_a_pre_contract_base]
+refuse that session unless the caller gives a base revision that holds no
+contract. When the contract at the base changes after a session started, a
+gate with that base MUST [test:
+tests/test_contract_binding.py::test_contract_changed_on_the_base_refuses_until_a_new_session]
+refuse the session; merge the base and start a new session. In a pull request
+that changes the contract, a session that starts after the change binds the
+new command, so a gate with the pull request's base MUST [test:
+tests/test_contract_binding.py::test_gate_with_base_refuses_a_contract_weakened_in_a_commit]
+refuse it until the change merges. Change the contract from a session that
+started before the change.
 
 A command check whose script is the runner, by its path or through a link,
 is a runner check. Verification MUST [test:
@@ -894,11 +922,19 @@ start the runner with `python -I`. The runner runs the test command as an
 argv list in the directory the command checker sets, the project root. A
 Python name runs showwork's own interpreter. The runner MUST [test:
 tests/test_contract_binding.py::test_runner_ignores_programs_inside_the_project]
-find any other program only through absolute `PATH` entries and skip a match
-that resolves inside the project. A program file in the project root MUST [test:
+find any other program only through absolute `PATH` entries outside the
+project, and skip a match that resolves inside the project. It MUST [test:
+tests/test_contract_binding.py::test_runner_never_searches_a_path_entry_in_the_project]
+never search a `PATH` entry that lies in the project by its path, such as an
+activated `.venv`, even when the entry, one of its parents or the program file
+is a link that leads outside the project. A program named by an absolute path
+in the project is refused the same way. A program file in the project root MUST [test:
 tests/test_contract_binding.py::test_npm_cmd_in_the_project_root_cannot_fake_a_pass]
 not replace the program on `PATH`, including on Windows, where a plain lookup
-searches the current directory first.
+searches the current directory first. A junction in an in-project `PATH` entry
+MUST [test:
+tests/test_contract_binding.py::test_npm_through_a_junction_in_the_project_cannot_fake_a_pass]
+not replace it either.
 
 Only the session's `tests` requirement chooses the runner's arguments. `require`
 and `claim` MUST [test:
@@ -911,8 +947,9 @@ bound command MAY [test:
 tests/test_contract_binding.py::test_claim_may_repeat_the_bound_command] pass.
 
 The binding trusts the committed contract. Without a base, a contract changed
-in a commit before `start` changes what a local close runs. A gate with the
-pull request's base revision refuses that session. A contract that no commit
+in a commit before `start`, or one in the working copy of an unborn branch,
+changes what a local close runs. A gate with the pull request's base revision
+refuses that session. A contract that no commit
 holds yet, such as one added in the same pull request, binds as written:
 review it when it is first committed. The contract decides which command
 runs; it does not judge whether the suite covers the request.

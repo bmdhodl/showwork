@@ -343,12 +343,77 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
                            "-C", str(root), *args], capture_output=True, timeout=15)
 
 
-def _has_head(root: Path) -> bool:
-    try:
-        result = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    except (OSError, subprocess.TimeoutExpired):
+def _git_marker(root: Path) -> Path | None:
+    """The nearest directory, from the root up, that has a .git entry."""
+    for place in (root, *root.parents):
+        if os.path.lexists(place / ".git"):
+            return place
+    return None
+
+
+def _unborn_branch(root: Path) -> bool:
+    """True when HEAD names a branch that has no commit yet.
+
+    Under --quiet, Git reports a broken or dangling branch ref the same way
+    as an unborn one. for-each-ref lists a dangling ref and warns about a
+    broken one; an unborn branch gives neither.
+    """
+    branch = _git(root, "symbolic-ref", "--quiet", "HEAD")
+    if branch.returncode:
         return False
-    return result.returncode == 0
+    name = branch.stdout.decode("utf-8", "replace").strip()
+    listing = _git(root, "for-each-ref", "--format=%(refname)", name)
+    return listing.returncode == 0 and not listing.stdout.strip() and not listing.stderr.strip()
+
+
+def _other_repository(root: Path, marker: Path) -> str | None:
+    """Why Git does not read the repository at ``marker``, or None when it does.
+
+    With a damaged .git, Git reports no repository, or it reads an enclosing
+    one whose HEAD holds no contract at this path.
+    """
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if top.returncode:
+        detail = top.stderr.decode("utf-8", "replace").strip()
+        return detail or "Git reads no repository there"
+    top_path = top.stdout.decode("utf-8", "replace").strip()
+    try:
+        if os.path.samefile(top_path, marker):
+            return None
+    except OSError:
+        pass
+    return f"Git reads the repository at {top_path} instead"
+
+
+def _has_head(root: Path) -> bool:
+    """True when HEAD names a commit; False when no commit can hold a contract.
+
+    No commit holds one when Git finds no repository at the project, or when
+    HEAD is an unborn branch. Raises ValueError when the project has a .git
+    that Git does not read as its repository, or when HEAD names no commit
+    for any other reason, so a damaged HEAD cannot let the working copy of
+    the contract bind the session.
+    """
+    marker = _git_marker(root)
+    if marker is None:
+        try:
+            probe = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return probe.returncode == 0
+    unreadable = f"cannot read HEAD in the Git repository at {marker}"
+    try:
+        problem = _other_repository(root, marker)
+        if problem is not None:
+            raise ValueError(f"{unreadable}: {problem}")
+        probe = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        if probe.returncode == 0:
+            return True
+        if probe.returncode == 1 and _unborn_branch(root):
+            return False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"{unreadable}: {exc}") from exc
+    raise ValueError(f"{unreadable}: HEAD names no commit and is not an unborn branch")
 
 
 def _committed_contract(root: Path, revision: str, label: str) -> dict | None:

@@ -10,18 +10,25 @@ All notable changes to showwork are recorded here.
   `verify --session`, `finish` and `gate` read the contract at `--base` when
   given, else at `HEAD`, and fail with `refuse_reason:
   default_contract_mismatch` when the session has no `tests` requirement or
-  that requirement runs a different command. The requirement description now
-  ends with the exact command. A session that changes the contract closes
-  against the command it started with; after that change is committed, gate
-  it with `--base`. The runner refuses a link or junction for itself or
-  `.showwork/`, runs the command in the project root that the checker sets,
-  and finds programs only through absolute `PATH` entries outside the
-  project, so a program file in the project cannot replace `npm`, `go` or
-  `cargo` on Windows. Only the session's `tests` requirement chooses the
+  that requirement runs a different command. A `HEAD` that Git cannot read,
+  or a `.git` that Git does not read as the project's repository, fails the
+  check instead of letting the working copy bind, even when the working copy
+  has no contract; an unborn branch still binds the working copy. The
+  requirement description now ends with the exact command. A session that
+  changes the contract closes against the command it started with; after
+  that change is committed, gate it with `--base`. The runner refuses a link
+  or junction for itself or `.showwork/`, runs the command in the project
+  root that the checker sets, and finds programs only through absolute
+  `PATH` entries outside the project. It never searches a `PATH` entry that
+  lies in the project, such as an activated `.venv`, even when a link there
+  leads outside, so a program file or link in the project cannot replace
+  `npm`, `go` or `cargo`. Only the session's `tests` requirement chooses the
   runner's arguments; `require`, `claim` and verification refuse any other
   command through it. Projects that ran `init` before this change need
-  `showwork init --force`, because the runner template changed. SPEC.md
-  documents the contract.
+  `showwork init --force`, because the runner template changed. SPEC.md and
+  README document the contract and the honest sessions it refuses: a session
+  from before the contract existed, a branch whose base changed the
+  contract, and sessions started after an unmerged contract change.
 - New `showwork lock` and `tests_intact` check type refuse a clean close when
   the agent moved its own finish line (#179). `lock` records a `session.lock`
   event with the requirements digest and the SHA-256 of each command script
