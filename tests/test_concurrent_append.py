@@ -173,18 +173,40 @@ def test_held_append_lock_leaves_ledger_readable(tmp_path):
         os.close(fd)
 
 
-def test_concurrent_record_claim_keeps_all_records(tmp_path):
-    """N parallel record_claim processes, released by a barrier.
+@pytest.mark.parametrize("subdir", ["claims", "sessions"])
+def test_first_writer_resolves_an_existing_directory(tmp_path, monkeypatch, subdir):
+    """A missing directory can resolve differently on Windows after creation."""
+    from showwork.ledger import record_event, session_events_path
 
-    On current main this fails on Windows (lost records, audit still GREEN).
-    On Linux main, POSIX O_APPEND usually keeps the lines, so this test can
-    pass there even without the lock. The lock/write unit test above is what
-    fails on every OS before the fix.
-    """
+    folder = tmp_path.resolve() / ".showwork" / subdir
+    lookup = session_claims_path if subdir == "claims" else session_events_path
+    lookup(tmp_path, "first")
+    assert not folder.exists()
+    resolve = Path.resolve
+
+    def check_directory(path, *args, **kwargs):
+        if path == folder:
+            assert path.is_dir(), "directory resolved before creation"
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", check_directory)
+    if subdir == "claims":
+        record_claim(tmp_path, "first", "first claim")
+    else:
+        record_event(tmp_path, "session.start", "first")
+    assert lookup(tmp_path, "first").is_file()
+
+
+@pytest.mark.parametrize("precreate", [True, False])
+def test_concurrent_record_claim_keeps_all_records(tmp_path, precreate):
+    """Release parallel writers with and without an existing claims directory."""
     session = "parallel"
     start_session(tmp_path, session)
-    # Make claims/ first: parallel first writers can race on that mkdir.
-    session_claims_path(tmp_path, session).parent.mkdir(parents=True, exist_ok=True)
+    claims_dir = session_claims_path(tmp_path, session).parent
+    if precreate:
+        claims_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        assert not claims_dir.exists()
     ready_dir = tmp_path / "ready"
     ready_dir.mkdir()
     barrier = tmp_path / "go"

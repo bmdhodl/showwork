@@ -215,10 +215,17 @@ def _existing_session_jsonl(folder: Path, session: str, current: Path, *,
 
 
 def _session_subdir_path(root: Path, subdir: str, session: str, *,
-                         claim_files: _ClaimFiles | None = None) -> Path:
-    base = ledger_dir(root).resolve()
+                         claim_files: _ClaimFiles | None = None,
+                         for_append: bool = False) -> Path:
+    stem = session_file_stem(session)
+    base = ledger_dir(root)
+    if for_append:
+        # On Windows a missing directory can resolve differently after another
+        # writer creates it. Establish it before resolving either path.
+        (base / subdir).mkdir(parents=True, exist_ok=True)
+    base = base.resolve()
     folder = (base / subdir).resolve()
-    current = (folder / f"{session_file_stem(session)}.jsonl").resolve()
+    current = (folder / f"{stem}.jsonl").resolve()
     existing = _existing_session_jsonl(folder, session, current, claim_files=claim_files)
     path = (existing or current).resolve()
     try:
@@ -642,7 +649,7 @@ def record_claim(root: Path, session: str, claim: str, check: dict | None = None
         rec["check"] = check
     if artifact:
         rec["artifact"] = artifact
-    _append(session_claims_path(root, session), rec)
+    _append(_session_subdir_path(root, "claims", session, for_append=True), rec)
     return rec
 
 
@@ -650,7 +657,7 @@ def record_retraction(root: Path, session: str, claim: str, reason: str) -> dict
     rec = {"session": session, "ts": _now(), "retracted": True,
            "retracts": {"session": session, "claim": claim},
            "retraction_reason": reason}
-    _append(session_claims_path(root, session), rec)
+    _append(_session_subdir_path(root, "claims", session, for_append=True), rec)
     return rec
 
 
@@ -684,14 +691,14 @@ def record_supersession(root: Path, session: str, target_session: str, claim: st
     rec = {"session": session, "ts": _now(),
            "supersedes": {"session": target_session, "claim": claim, "ts": ts},
            "supersession_reason": reason.strip()}
-    _append(session_claims_path(root, session), rec)
+    _append(_session_subdir_path(root, "claims", session, for_append=True), rec)
     return rec
 
 
 def record_event(root: Path, event: str, session: str, **fields) -> dict:
     rec = {"event": event, "session": session, "ts": _now()}
     rec.update({k: v for k, v in fields.items() if v is not None})
-    _append(session_events_path(root, session), rec)
+    _append(_session_subdir_path(root, "sessions", session, for_append=True), rec)
     return rec
 
 
