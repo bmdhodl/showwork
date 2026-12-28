@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .checks import apply_append_retractions, evaluate_records, gaps_payload, validate_check_shape
+from .commit_stamp import begin_stamp, save_stamp
 from .snapshot import (
     escape_result,
     merge_undeclared,
@@ -1021,6 +1022,7 @@ def finish_session(root: Path, session: str, status: str = "ok",
     status = status_norm
     from .outcomes import receipt_manifest, resolve_base
     base_revision = resolve_base(root, base) if base is not None else None
+    stamp = begin_stamp(root)
     state = None
     verdict = None
     if not no_verify:
@@ -1044,11 +1046,12 @@ def finish_session(root: Path, session: str, status: str = "ok",
         elif not checks_only and state["outcome"]["verdict"] != "VERIFIED":
             refuse_reason = "acceptance_requirements_unverified"
         if refuse_reason is not None:
-            record_event(root, "session.finish.refused", session,
-                         status=status, claims_verdict=verdict, note=note,
-                         refuse_reason=refuse_reason,
-                         claims_unverified=unverified,
-                         lock_check=state.get("lock"))
+            event = record_event(
+                root, "session.finish.refused", session,
+                status=status, claims_verdict=verdict, note=note,
+                refuse_reason=refuse_reason, claims_unverified=unverified,
+                lock_check=state.get("lock"))
+            save_stamp(root, stamp, event, state)
             if state is not None:
                 # Surface the refuse reason on the returned state for CLI/tests.
                 state = dict(state)
@@ -1056,17 +1059,19 @@ def finish_session(root: Path, session: str, status: str = "ok",
                 state["gaps"] = unverified
                 state["refuse_reason"] = refuse_reason
             return 2, state
-    record_event(root, "session.finish", session, status=status,
-                 claims_verdict=verdict,
-                 completion_scope="checks_only" if checks_only else "outcome",
-                 outcome=(state or {}).get("outcome"),
-                 receipt_manifest=receipt_manifest(root, session),
-                 command_evidence=[{k: r[k] for k in ("requirement_id", "evidence")}
-                                   for r in (state or {}).get("results", [])
-                                   if "requirement_id" in r and "evidence" in r],
-                 verify_bypassed=(True if (no_verify and status == "ok") else None),
-                 lock_check=(state or {}).get("lock"),
-                 note=note)
+    event = record_event(
+        root, "session.finish", session, status=status,
+        claims_verdict=verdict,
+        completion_scope="checks_only" if checks_only else "outcome",
+        outcome=(state or {}).get("outcome"),
+        receipt_manifest=receipt_manifest(root, session),
+        command_evidence=[{k: r[k] for k in ("requirement_id", "evidence")}
+                          for r in (state or {}).get("results", [])
+                          if "requirement_id" in r and "evidence" in r],
+        verify_bypassed=(True if (no_verify and status == "ok") else None),
+        lock_check=(state or {}).get("lock"),
+        note=note)
+    save_stamp(root, stamp, event, state)
     return 0, state
 
 

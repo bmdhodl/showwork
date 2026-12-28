@@ -12,7 +12,7 @@
     showwork status [--session S] [--json]
     showwork receipts [--session S | --task-id ID] [--json] [--html FILE]
     showwork report [--since YYYY-MM-DD] [--exclude-campaign] [--json]
-    showwork init [--cursor] [--claude] [--ci] [--force]
+    showwork init [--cursor] [--claude] [--ci] [--commit-stamp] [--force]
 
 Exit codes: 0 GREEN, 3 YELLOW, 2 RED (and `finish --status ok` exits 2 when
 this session's own claims do not verify).
@@ -68,6 +68,7 @@ from .ledger import (
     weakened_reason,
 )
 from .receipts import receipts_payload, render_badges_html, resolve_receipts_root
+from .commit_stamp import begin_stamp, configure as configure_stamp, save_stamp
 from .contract import apply_default_contract
 from .scaffold import init_project, uninstall_project
 from .report import render_status, render_usage, session_status, usage_report
@@ -560,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ci", action="store_true",
                    help="write docs/ci/showwork-verify.yml (does not touch .github/)")
     p.add_argument("--codex", action="store_true", help="write project Codex hook and skill")
+    p.add_argument("--commit-stamp", action="store_true",
+                   help="install optional Git prepare-commit-msg and commit-msg hooks")
     p.add_argument("--preview", action="store_true", help="show planned paths without writing")
     p.add_argument("--uninstall", action="store_true", help="remove only unchanged generated content")
     p.add_argument("--force", action="store_true",
@@ -827,6 +830,12 @@ def main(argv: list[str] | None = None) -> int:
                       note="wrapped: " + " ".join(cmd) +
                            (f"; max_seconds={args.max_seconds:g}" if args.max_seconds else ""),
                       host_session=_host_session())
+
+        def failed_run(**fields) -> None:
+            event = record_event(root, "session.finish", args.session, **fields)
+            if args.gate:
+                save_stamp(root, None, event, None)
+
         # The wrapped process inherits the session and root, so anything it
         # runs can record claims without extra plumbing.
         env = {**os.environ, SESSION_ENV: args.session, ROOT_ENV: str(root)}
@@ -865,9 +874,8 @@ def main(argv: list[str] | None = None) -> int:
                 if status == "error":
                     # Not a budget overrun: the pattern was never judged.
                     print(f"KEEP: {result}; no receipt was written.", file=sys.stderr)
-                    record_event(root, "session.finish", args.session,
-                                 status="error", command_exit=proc_code,
-                                 observed_by="run-wrapper", note=result)
+                    failed_run(status="error", command_exit=proc_code,
+                               observed_by="run-wrapper", note=result)
                     return proc_code or 1
                 _write_kept(keep_path, result, root)
         except subprocess.TimeoutExpired as timeout_exc:
@@ -891,8 +899,7 @@ def main(argv: list[str] | None = None) -> int:
                           "no receipt was written.", file=sys.stderr)
             verdict = budget.check()
             state = verify_session(root, args.session)
-            record_event(
-                root, "session.finish", args.session,
+            failed_run(
                 status="budget_exceeded", claims_verdict=state["verdict"],
                 command_exit=124, observed_by="run-wrapper",
                 budget_max_seconds=args.max_seconds,
@@ -906,10 +913,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         except FileNotFoundError as exc:
-            record_event(root, "session.finish", args.session, status="error",
-                         observed_by="run-wrapper", note=f"command not found: {exc}")
+            failed_run(status="error", observed_by="run-wrapper", note=f"command not found: {exc}")
             print(f"showwork run: command not found: {cmd[0]}", file=sys.stderr)
             return 127
+        stamp = begin_stamp(root) if args.gate else None
         state = verify_session(root, args.session)
         verdict = budget.check()
         gate_refuse = (
@@ -932,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
                     "detail": "clean close needs at least one falsifiable claim that verifies",
                     "type": None,
                 }]
-            record_event(
+            event = record_event(
                 root, "session.finish.refused", args.session,
                 status="ok",
                 claims_verdict=("RED" if refuse_reason == "no_check_backed_claims"
@@ -945,26 +952,30 @@ def main(argv: list[str] | None = None) -> int:
                 budget_exceeded=verdict.exceeded,
                 budget_reason=verdict.reason,
             )
+            save_stamp(root, stamp, event, state)
             print(f"wrapped command exit {proc_code}; claims: {state['verdict']} "
                   f"({state['passed']}/{state['total']} verified)")
             print("GATE: the command reported success but this session's "
                   "claims do not meet the exit gate.", file=sys.stderr)
             return 2
         from .outcomes import receipt_manifest
-        record_event(root, "session.finish", args.session,
-                     status=("ok" if proc_code == 0 else "error"),
-                     claims_verdict=state["verdict"], command_exit=proc_code,
-                     completion_scope="outcome" if args.gate else "observed",
-                     outcome=state["outcome"],
-                     receipt_manifest=receipt_manifest(root, args.session),
-                     command_evidence=[{k: r[k] for k in ("requirement_id", "evidence")}
-                                       for r in state["results"]
-                                       if "requirement_id" in r and "evidence" in r],
-                     observed_by="run-wrapper",
-                     budget_max_seconds=args.max_seconds,
-                     budget_elapsed_seconds=round(budget.elapsed, 3),
-                     budget_exceeded=verdict.exceeded,
-                     budget_reason=verdict.reason)
+        event = record_event(
+            root, "session.finish", args.session,
+            status=("ok" if proc_code == 0 else "error"),
+            claims_verdict=state["verdict"], command_exit=proc_code,
+            completion_scope="outcome" if args.gate else "observed",
+            outcome=state["outcome"],
+            receipt_manifest=receipt_manifest(root, args.session),
+            command_evidence=[{k: r[k] for k in ("requirement_id", "evidence")}
+                              for r in state["results"]
+                              if "requirement_id" in r and "evidence" in r],
+            observed_by="run-wrapper",
+            budget_max_seconds=args.max_seconds,
+            budget_elapsed_seconds=round(budget.elapsed, 3),
+            budget_exceeded=verdict.exceeded,
+            budget_reason=verdict.reason)
+        if args.gate:
+            save_stamp(root, stamp, event, state)
         print(f"wrapped command exit {proc_code}; claims: {state['verdict']} "
               f"({state['passed']}/{state['total']} verified)")
         return proc_code
@@ -1061,6 +1072,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "init":
         selected = args.cursor or args.claude or args.ci or args.codex
+        if args.commit_stamp:
+            print(configure_stamp(root, preview=args.preview, uninstall=args.uninstall))
+            if not selected:
+                return 0
         operation = uninstall_project if args.uninstall else init_project
         options = {"preview": args.preview}
         if not args.uninstall:
