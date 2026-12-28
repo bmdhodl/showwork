@@ -145,6 +145,55 @@ enforces a close.
 [Claude Code adapter](docs/claude-code.md) ·
 [CI setup](docs/ci.md)
 
+### Stamp Git commits (optional)
+
+In a regular clone, opt in before closing a session:
+
+```bash
+showwork init --commit-stamp --preview
+showwork init --commit-stamp
+```
+
+Plain `init` leaves stamping off. The option installs two local Git hooks.
+`prepare-commit-msg` records the message source and a fingerprint so an
+untouched template can still abort the commit. `commit-msg` adds the stamp
+after editing. If either hook already exists or Git uses a custom hooks
+directory, installation skips both, even with `--force`. Remove the unchanged
+pair with `showwork init --commit-stamp --uninstall`.
+
+After `finish` or `run --gate`, commit as usual. The trailer looks like this:
+
+```text
+Showwork: PASS 4/4 checks, receipt 54c5ee25018d
+Showwork: REFUSED 3/4 checks (tests-pass failed), receipt c95b729d018c
+Showwork: none
+```
+
+The hash is the first 12 characters of the session events file's audit head.
+A refusal names the first failed requirement ID or the gate's refusal reason.
+Find commits stamped without a matching result:
+
+```bash
+git log --grep "Showwork: none"
+```
+
+The latest local result lives in `.git/showwork-commit-stamp.json`. It applies
+only to the same branch, parent and source files seen during verification,
+including non-ignored new files. The hook compares staged paths, modes and
+raw blob IDs. You can stage after checking and keep later edits out of the
+commit. A partial commit missing a checked change gets `none`. Receipts can
+stay local, but stage them with the change to let others inspect the evidence.
+
+Stamping is advisory. The hooks never rerun checks or block a commit on
+failure. A bypassed, checks-only or blocked close cannot earn PASS.
+Intent-to-add entries, submodules, links or content transformed by Git can
+yield `none`. If a hook cannot run or you use `git commit --no-verify`, the
+message can remain unstamped. Git does not tell hooks whether you passed
+`--cleanup=strip`. A message made up only of comment lines, such as
+`git commit -m '#211'`, stays untouched so a stamp cannot turn an empty
+message into a commit. The query covers explicit stamps only.
+Use the [CI gate](docs/ci.md) to enforce verification.
+
 ## Check types
 
 | Type | What it checks |
